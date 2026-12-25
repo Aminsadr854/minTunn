@@ -416,12 +416,16 @@ func TestWriterDropsOversizedPacketWithoutKillingStream(t *testing.T) {
 	defer r.removeConn(st)
 
 	// Enqueue an oversized packet (> 65530 once sealed) followed by a normal packet.
-	big := make([]byte, 65535)
-	if !st.enqueue(&big) {
+	big := getRevPkt()
+	*big = (*big)[:maxPacket]
+	if !st.enqueue(big) {
+		putRevPkt(big)
 		t.Fatal("enqueue big failed")
 	}
-	small := []byte("still-alive")
-	if !st.enqueue(&small) {
+	small := getRevPkt()
+	*small = append((*small)[:0], "still-alive"...)
+	if !st.enqueue(small) {
+		putRevPkt(small)
 		t.Fatal("enqueue small failed")
 	}
 	_ = b.SetReadDeadline(time.Now().Add(2 * time.Second))

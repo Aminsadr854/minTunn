@@ -48,6 +48,7 @@ jobs:
           CHROMIUM_PATH: /usr/bin/google-chrome
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: panel-browser-screenshots
           path: test-results/
