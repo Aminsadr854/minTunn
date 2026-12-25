@@ -549,4 +549,52 @@ if [[ "$url" == *mode=json* ]]; then cp "$FIXTURE/metadata" "$2"; else cp "$FIXT
                              env=dict(self.env, WORK=str(w4)), capture_output=True, text=True)
         self.assertNotEqual(res.returncode, 0)
 
+    def test_installer_fetch_release_archive_bundle(self):
+        import hashlib
+        import tarfile
+
+        fixture = self.d / 'arch-fixture'; fixture.mkdir()
+        bundle = self.d / 'mintunn'; bundle.mkdir()
+        inner = {
+            'mintunn-linux-amd64': b'cli-bin',
+            'mintunn-engine-linux-amd64': b'eng-bin',
+            'mintunn-kernel.sh': b'#!/bin/sh\n',
+        }
+        inner_sums = ''.join(f'{hashlib.sha256(v).hexdigest()}  {k}\n' for k, v in inner.items())
+        for k, v in inner.items():
+            (bundle / k).write_bytes(v)
+        (bundle / 'SHA256SUMS').write_text(inner_sums)
+        archive_path = fixture / 'mintunn-linux-amd64.tar.gz'
+        with tarfile.open(archive_path, 'w:gz') as tf:
+            tf.add(bundle, arcname='mintunn')
+        outer_sum = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        (fixture / 'SHA256SUMS').write_text(f'{outer_sum}  mintunn-linux-amd64.tar.gz\n')
+
+        self.tool('curl', '''url=''; for arg; do [[ "$arg" == https://* ]] && url="$arg"; done
+printf '%s\\n' "$url" >> "$FIXTURE/urls"
+while [[ "$1" != -o ]]; do shift; done
+cp "$FIXTURE/${url##*/}" "$2"''')
+
+        script = (ROOT / 'install.sh').read_text()
+        fetch_fn = script[script.index('fetch_release() {'):script.index('\n# Go publishes')]
+        off_fn = script[script.index('verify_sha256_file() {'):script.index('\nWORK="$(mktemp -d)"')]
+        code = (
+            'set -euo pipefail\n'
+            'die() { echo "$*" >&2; exit 1; }\n'
+            'step() { :; }\nok() { :; }\n'
+            'ARCH=amd64\n'
+            'ASSETS=(mintunn-linux-amd64 mintunn-engine-linux-amd64 mintunn-kernel.sh)\n'
+            + fetch_fn + '\n' + off_fn + '\nfetch_release\n'
+        )
+        work = self.d / 'arch-work'; work.mkdir()
+        res = subprocess.run(['bash', '-c', code],
+                             env=dict(self.env, WORK=str(work), FIXTURE=str(fixture), VERSION='v1.0.0', REPO='Aminsadr854/minTunn'),
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((work / 'mintunn-linux-amd64').read_bytes(), b'cli-bin')
+        self.assertEqual((fixture / 'urls').read_text().splitlines(), [
+            'https://github.com/Aminsadr854/minTunn/releases/download/v1.0.0/SHA256SUMS',
+            'https://github.com/Aminsadr854/minTunn/releases/download/v1.0.0/mintunn-linux-amd64.tar.gz',
+        ])
+
 if __name__ == '__main__': unittest.main()

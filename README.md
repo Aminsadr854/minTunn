@@ -72,14 +72,14 @@ In `sudo mintunn`, open **Web Panel → Start**. Use the URL and login code prin
 
 On a connected device, download the bundle for the target server and transfer it there. Run the following in a new directory containing the archive. The example uses amd64. Replace the filename for ARM.
 
-[amd64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-amd64.zip) · [arm64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-arm64.zip) · [armv7](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-armv7.zip)
+[amd64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-amd64.tar.gz) · [arm64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-arm64.tar.gz) · [armv7](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-armv7.tar.gz)
 
 ```bash
-unzip -q mintunn-offline-amd64.zip &&
-  sudo bash mintunn-offline/install.sh
+tar -xzf mintunn-linux-amd64.tar.gz &&
+  sudo bash mintunn/install.sh
 ```
 
-The bundled installer verifies SHA256SUMS locally. If unzip is unavailable, extract the matching tar.gz release asset with tar. Install required system utilities before disconnecting the host.
+The bundled installer verifies SHA256SUMS locally. Install required system utilities before disconnecting the host.
 
 ## Operator reference
 

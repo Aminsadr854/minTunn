@@ -72,11 +72,11 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/Aminsadr854/minTunn/mai
 
 На устройстве с интернетом скачайте архив для архитектуры целевого сервера и перенесите его на сервер. Выполните команды в новом каталоге с архивом. В примере используется amd64. Для ARM замените имя файла.
 
-[amd64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-amd64.zip) · [arm64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-arm64.zip) · [armv7](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-armv7.zip)
+[amd64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-amd64.tar.gz) · [arm64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-arm64.tar.gz) · [armv7](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-armv7.tar.gz)
 
 ```bash
-unzip -q mintunn-offline-amd64.zip &&
-  sudo bash mintunn-offline/install.sh
+tar -xzf mintunn-linux-amd64.tar.gz &&
+  sudo bash mintunn/install.sh
 ```
 
 Установщик из архива проверяет SHA256SUMS локально. Если unzip недоступен, распакуйте соответствующий архив tar.gz с помощью tar. Установите необходимые системные утилиты до отключения сервера от сети.

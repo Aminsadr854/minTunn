@@ -74,11 +74,11 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/Aminsadr854/minTunn/mai
 
 روی دستگاهی با اینترنت، بستهٔ معماری سرور را بگیرید و به سرور منتقل کنید. دستورها را در پوشه‌ای تازه که فقط فایل ZIP در آن است اجرا کنید. مثال برای amd64 است؛ برای ARM نام فایل را تغییر دهید.
 
-[amd64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-amd64.zip) · [arm64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-arm64.zip) · [armv7](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-offline-armv7.zip)
+[amd64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-amd64.tar.gz) · [arm64](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-arm64.tar.gz) · [armv7](https://github.com/Aminsadr854/minTunn/releases/latest/download/mintunn-linux-armv7.tar.gz)
 
 ```bash
-unzip -q mintunn-offline-amd64.zip &&
-  sudo bash mintunn-offline/install.sh
+tar -xzf mintunn-linux-amd64.tar.gz &&
+  sudo bash mintunn/install.sh
 ```
 
 نصاب داخل بسته SHA256SUMS را محلی بررسی می‌کند. اگر unzip ندارید، بستهٔ tar.gz همان معماری را با tar باز کنید. ابزارهای سیستمی موردنیاز را پیش از قطع اینترنت نصب کنید.

@@ -179,15 +179,21 @@ ASSETS=(
     "mintunn-agent.service"
 )
 
-# fetch_release downloads the assets and SHA256SUMS of one release into WORK and stops
-# before installing anything if a file is missing from SHA256SUMS or its hash differs.
+# fetch_release downloads the release archive (or legacy loose assets) and SHA256SUMS
+# into WORK and stops before installing anything if a file is missing from SHA256SUMS
+# or its hash differs.
 fetch_release() {
-    local base a line
+    local base a line expected actual archive=""
+    local gh_token="${MINTUNN_TOKEN:-${GITHUB_TOKEN:-}}"
+    local curl_auth=()
+    if [[ -n "$gh_token" ]]; then
+        curl_auth=(-H "Authorization: Bearer ${gh_token}")
+    fi
     if [[ "${VERSION}" == "latest" ]]; then
         # GitHub /releases/latest excludes draft and pre-release entries.
         # Resolve it once so every asset belongs to the same stable tag.
         local resolved
-        resolved="$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+        resolved="$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 ${curl_auth[@]+"${curl_auth[@]}"} -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
         VERSION="${resolved##*/}"
         [[ "$VERSION" =~ ^v[0-9][A-Za-z0-9_.-]*$ ]] || die "cannot resolve release tag"
         base="https://github.com/${REPO}/releases/download/${VERSION}"
@@ -196,18 +202,48 @@ fetch_release() {
         base="https://github.com/${REPO}/releases/download/${VERSION}"
     fi
     echo "Downloading minTunn (${VERSION}) from github.com/${REPO}..."
-    curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 "${base}/SHA256SUMS" -o "${WORK}/SHA256SUMS" \
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 ${curl_auth[@]+"${curl_auth[@]}"} "${base}/SHA256SUMS" -o "${WORK}/SHA256SUMS" \
         || die "download failed: ${base}/SHA256SUMS"
+
+    if [[ -n "${ARCH:-}" ]]; then
+        local cand_archive="mintunn-linux-${ARCH}.tar.gz"
+        if awk -v name="$cand_archive" '$2 == name { found = 1 } END { exit !found }' "${WORK}/SHA256SUMS"; then
+            archive="$cand_archive"
+        fi
+    fi
+
+    if [[ -n "$archive" ]]; then
+        curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 ${curl_auth[@]+"${curl_auth[@]}"} "${base}/${archive}" -o "${WORK}/${archive}" \
+            || die "download failed: ${base}/${archive}"
+        echo "Verifying SHA-256..."
+        line="$(awk -v name="$archive" '$2 == name && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ {print}' "${WORK}/SHA256SUMS")"
+        [[ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ]] || die "duplicate checksum for ${archive}"
+        [[ -n "${line}" ]] || die "${archive} is not listed in SHA256SUMS. Nothing was installed."
+        expected="${line%% *}"
+        if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${WORK}/${archive}" | awk '{print $1}' | tr 'A-F' 'a-f')"
+        elif command -v shasum >/dev/null 2>&1; then
+            actual="$(shasum -a 256 "${WORK}/${archive}" | awk '{print $1}' | tr 'A-F' 'a-f')"
+        elif command -v openssl >/dev/null 2>&1; then
+            actual="$(openssl dgst -sha256 "${WORK}/${archive}" | awk '{print $NF}' | tr 'A-F' 'a-f')"
+        else
+            die "no SHA-256 tool available"
+        fi
+        [[ -n "$actual" && "$actual" == "$(printf '%s' "$expected" | tr 'A-F' 'a-f')" ]] \
+            || die "checksum mismatch for ${archive}: the download is corrupt or was modified. Nothing was installed."
+        use_offline "${WORK}/${archive}"
+        return 0
+    fi
+
     if awk '$2 == "mintunn-proxy.service" { found = 1 } END { exit !found }' "${WORK}/SHA256SUMS"; then
         ASSETS+=(mintunn-proxy.service)
     fi
     for a in "${ASSETS[@]}"; do
-        curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 "${base}/${a}" -o "${WORK}/${a}" \
+        curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 ${curl_auth[@]+"${curl_auth[@]}"} "${base}/${a}" -o "${WORK}/${a}" \
             || die "download failed: ${base}/${a}"
     done
 
     echo "Verifying SHA-256..."
-    local expected actual
     for a in "${ASSETS[@]}"; do
         line="$(awk -v name="$a" '$2 == name && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ {print}' "${WORK}/SHA256SUMS")"
         [[ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ]] || die "duplicate checksum for ${a}"
@@ -424,6 +460,8 @@ use_offline() {
     if [[ -d "$src" ]]; then
         if [[ -f "${src}/SHA256SUMS" ]]; then
             bundle_dir="$src"
+        elif [[ -f "${src}/mintunn/SHA256SUMS" ]]; then
+            bundle_dir="${src}/mintunn"
         elif [[ -f "${src}/mintunn-offline/SHA256SUMS" ]]; then
             bundle_dir="${src}/mintunn-offline"
         else
@@ -460,6 +498,8 @@ use_offline() {
         esac
         if [[ -f "${extract_dir}/SHA256SUMS" ]]; then
             bundle_dir="${extract_dir}"
+        elif [[ -f "${extract_dir}/mintunn/SHA256SUMS" ]]; then
+            bundle_dir="${extract_dir}/mintunn"
         elif [[ -f "${extract_dir}/mintunn-offline/SHA256SUMS" ]]; then
             bundle_dir="${extract_dir}/mintunn-offline"
         else
@@ -483,7 +523,7 @@ use_offline() {
         ASSETS+=(mintunn-proxy.service)
     fi
     for a in "${ASSETS[@]}"; do
-        [[ -f "${bundle_dir}/${a}" ]] || die "missing ${a} in offline bundle (this server is linux/${ARCH}; use mintunn-offline-${ARCH}.zip or the universal mintunn-offline.zip)"
+        [[ -f "${bundle_dir}/${a}" ]] || die "missing ${a} in bundle (this server is linux/${ARCH}; use mintunn-linux-${ARCH}.tar.gz)"
         cp "${bundle_dir}/${a}" "${WORK}/${a}"
     done
 
