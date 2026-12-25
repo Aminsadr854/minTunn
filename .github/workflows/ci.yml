@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -race ./cmd/mintunn-engine ./pkg/agent ./pkg/crypto ./pkg/dpi ./pkg/l4 ./pkg/localproxy ./pkg/notify ./pkg/pathctl ./pkg/socks ./pkg/tunnel ./pkg/webpanel
+      - run: shellcheck install.sh scripts/*.sh
+      - run: python3 -m unittest discover -s tests -v
+
+  kernel-gre:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build engine
+        run: go build -o "$RUNNER_TEMP/engine" ./cmd/mintunn-engine
+      - name: Verify DIRECT and REVERSE GRE with real kernel devices
+        run: sudo timeout 60 unshare --mount --net --pid --fork --mount-proc env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin MINTUNN_TEST_NETNS=1 bash tests/integration-gre.sh "$RUNNER_TEMP/engine" "$PWD/scripts/mintunn-kernel.sh"
+
+  panel-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --prefix "$RUNNER_TEMP/panel-browser" --no-audit --no-fund playwright@1.56.1
+      - run: node tests/panel-browser.mjs
+        env:
+          PLAYWRIGHT_PATH: ${{ runner.temp }}/panel-browser/node_modules/playwright
+          CHROMIUM_PATH: /usr/bin/google-chrome
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: panel-browser-screenshots
+          path: test-results/

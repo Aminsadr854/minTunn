@@ -1,0 +1,618 @@
+package l4
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	mathrand "math/rand/v2"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const testToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// Engine listeners bind after configuration. Keep their test ports distinct
+// and below the Linux runner's ephemeral range so outgoing dials cannot take them.
+const testPortCount = 10000
+
+var testPortOffset = mathrand.Uint32N(testPortCount)
+var nextTestPort atomic.Uint32
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	for range testPortCount {
+		port := 20000 + int((testPortOffset+nextTestPort.Add(1))%testPortCount)
+		err := probeTestPort(port)
+		if err == nil {
+			return port
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no free TCP/UDP test port")
+	return 0
+}
+
+func probeTestPort(port int) error {
+	addr := ":" + strconv.Itoa(port)
+	tcp, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer tcp.Close()
+	udp, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		return err
+	}
+	return udp.Close()
+}
+
+// services starts a TCP echo and a UDP echo on one port of the loopback and
+// returns that port.
+func services(t *testing.T) int {
+	t.Helper()
+	port := freePort(t)
+	tl, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tl.Close(); ul.Close() })
+	go func() {
+		for {
+			c, err := tl.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, a, err := ul.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = ul.WriteTo(buf[:n], a)
+		}
+	}()
+	return port
+}
+
+// tunnel starts both ends of transport and returns the Iran-side forwarded port.
+func tunnel(t *testing.T, transport, kharejToken string, target int) (int, *Stats) {
+	t.Helper()
+	tunPort, fwd := freePort(t), freePort(t)
+	for fwd == tunPort {
+		fwd = freePort(t)
+	}
+	iran := Config{Role: "iran", Transport: transport, Port: tunPort, Token: testToken,
+		Forwards: []Forward{{Listen: fwd, Target: target}}, Logf: t.Logf}
+	kharej := Config{Role: "kharej", Transport: transport, Port: tunPort, RemoteIP: "127.0.0.1",
+		Token: kharejToken, Pool: 4, Conns: 2, Logf: t.Logf}
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	serverDone := make(chan struct{})
+	st := &Stats{}
+	iran.Logf = func(format string, args ...any) {
+		t.Logf(format, args...)
+		if strings.Contains(format, "listening on") {
+			close(ready)
+		}
+	}
+	go func() {
+		defer close(serverDone)
+		if err := Run(ctx, iran, st); err != nil {
+			t.Errorf("Iran engine: %v", err)
+		}
+	}()
+	t.Cleanup(func() { cancel(); <-serverDone })
+	select {
+	case <-ready:
+	case <-serverDone:
+		t.Fatal("Iran engine stopped before binding its forwarded ports")
+	case <-time.After(15 * time.Second):
+		t.Fatal("Iran engine did not bind its forwarded ports")
+	}
+	clientDone := make(chan struct{})
+	go func() { defer close(clientDone); _ = Run(ctx, kharej, nil) }()
+	t.Cleanup(func() { cancel(); <-clientDone })
+	if kharejToken == iran.Token {
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		timeout := time.NewTimer(2 * handshakeTimeout)
+		defer timeout.Stop()
+		for st.Links.Load() == 0 {
+			select {
+			case <-tick.C:
+			case <-clientDone:
+				t.Fatal("client stopped before peer authentication")
+			case <-timeout.C:
+				t.Fatal("no authenticated carrier became available")
+			}
+		}
+	}
+	return fwd, st
+}
+
+// roundTrip sends size random bytes through port and reads them back. With
+// halfClose the client then half-closes and expects the echo to end too.
+func roundTrip(t *testing.T, port int, size int, halfClose bool) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// This checks exact byte delivery, including on a busy race build.
+	// A slow stream making progress has a different failure mode from a stall.
+	const idle = 20 * time.Second
+	end := time.Now().Add(time.Minute)
+	_ = c.SetWriteDeadline(end)
+	data := make([]byte, size)
+	rand.Read(data)
+	go func() { _, _ = c.Write(data) }()
+	got := make([]byte, size)
+	for received := 0; received < len(got); {
+		deadline := time.Now().Add(idle)
+		if end.Before(deadline) {
+			deadline = end
+		}
+		_ = c.SetReadDeadline(deadline)
+		n, err := c.Read(got[received:])
+		received += n
+		if err != nil && received < len(got) {
+			t.Fatalf("TCP echo after %d/%d bytes: %v", received, len(got), err)
+		}
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("TCP echo changed the data")
+	}
+	if halfClose {
+		_ = c.(*net.TCPConn).CloseWrite()
+		if n, err := c.Read(got[:1]); n != 0 || err != io.EOF {
+			t.Fatalf("after half-close: %d bytes, %v", n, err)
+		}
+	}
+}
+
+func udpTrip(t *testing.T, port int) {
+	t.Helper()
+	c, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	buf := make([]byte, 2048)
+	for i := 0; i < 20; i++ {
+		msg := make([]byte, 1200)
+		rand.Read(msg)
+		_, _ = c.Write(msg)
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := c.Read(buf)
+		if err == nil && bytes.Equal(buf[:n], msg) {
+			return
+		}
+	}
+	t.Fatal("no UDP echo through the tunnel")
+}
+
+func TestTransportsCarryTCPAndUDP(t *testing.T) {
+	for _, tr := range []string{"tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux", "udp", "udpmux", "game-kcp"} {
+		t.Run(tr, func(t *testing.T) {
+			target := services(t)
+			fwd, st := tunnel(t, tr, testToken, target)
+			roundTrip(t, fwd, 3<<20, !Mux(tr))
+			for i := 0; i < 20; i++ {
+				roundTrip(t, fwd, 1000, !Mux(tr))
+			}
+			udpTrip(t, fwd)
+			if st.Down.Load() < 3<<20 || st.Up.Load() < 3<<20 {
+				t.Fatalf("stats not counted: up %d down %d", st.Up.Load(), st.Down.Load())
+			}
+		})
+	}
+}
+
+func TestWrongTokenCarriesNothing(t *testing.T) {
+	target := services(t)
+	other := strings.Repeat("f", 64)
+	fwd, _ := tunnel(t, "tcpmux", other, target)
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(fwd)), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(8 * time.Second))
+	_, _ = c.Write([]byte("hello"))
+	_ = c.(*net.TCPConn).CloseWrite()
+	got, _ := io.ReadAll(c)
+	if len(got) != 0 {
+		t.Fatalf("a Kharej server with the wrong token carried %q", got)
+	}
+}
+
+func TestParseForwards(t *testing.T) {
+	f, err := ParseForwards([]string{"443", "2053=8443"})
+	if err != nil || len(f) != 2 || f[0] != (Forward{443, 443}) || f[1] != (Forward{2053, 8443}) {
+		t.Fatalf("got %v %v", f, err)
+	}
+	if _, err := ParseForwards([]string{"0"}); err == nil {
+		t.Fatal("port 0 accepted")
+	}
+}
+
+// A flood of connections that never finish the handshake is shed past the
+// per-source cap instead of holding a socket and a goroutine each, and the
+// tunnel works again once the flood stops.
+func TestUnfinishedHandshakesAreBounded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tunPort := freePort(t)
+	go func() {
+		_ = Run(ctx, Config{Role: "iran", Transport: "tcp", Port: tunPort, Token: testToken,
+			Forwards: []Forward{{Listen: freePort(t), Target: 1}}, Logf: t.Logf}, nil)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort))
+	var idle []net.Conn
+	defer func() {
+		for _, c := range idle {
+			c.Close()
+		}
+	}()
+	for i := 0; i < maxPendingPerIP; i++ {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle = append(idle, c)
+	}
+	time.Sleep(300 * time.Millisecond)
+	extra, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extra.Close()
+	_ = extra.SetReadDeadline(time.Now().Add(3 * time.Second))
+	start := time.Now()
+	if _, err := extra.Read(make([]byte, 1)); err == nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("connection past the cap was held: err %v after %v", err, time.Since(start))
+	}
+	for _, c := range idle {
+		c.Close()
+	}
+	idle = nil
+	time.Sleep(1500 * time.Millisecond) // failed handshakes keep their slot for a second
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := clientHandshakeV3(c, deriveAuthKey(testToken), "tcp", [runIDLen]byte{}); err != nil {
+		t.Fatalf("handshake after the flood: %v", err)
+	}
+}
+
+func TestDirectModeL4CarriesTCPAndUDP(t *testing.T) {
+	for _, tr := range []string{"tcp", "tcpmux", "ws", "udpmux"} {
+		t.Run("direct-"+tr, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			target := services(t)
+			tunPort, fwd := freePort(t), freePort(t)
+			st := &Stats{}
+			kharej := Config{
+				Role: "kharej", Transport: tr, Direct: true, Port: tunPort,
+				Token: testToken, Logf: t.Logf,
+			}
+			iran := Config{
+				Role: "iran", Transport: tr, Direct: true, Port: tunPort, RemoteIP: "127.0.0.1",
+				Token: testToken, Pool: 4, Conns: 2,
+				Forwards: []Forward{{Listen: fwd, Target: target}}, Logf: t.Logf,
+			}
+			go func() { _ = Run(ctx, kharej, nil) }()
+			time.Sleep(150 * time.Millisecond)
+			go func() { _ = Run(ctx, iran, st) }()
+			time.Sleep(250 * time.Millisecond)
+			roundTrip(t, fwd, 1<<20, !Mux(tr))
+			udpTrip(t, fwd)
+		})
+	}
+}
+
+func TestAdmissionCounts(t *testing.T) {
+	var a admission
+	for i := 0; i < maxPendingPerIP; i++ {
+		if !a.take("192.0.2.1") {
+			t.Fatalf("slot %d refused", i)
+		}
+	}
+	if a.take("192.0.2.1") {
+		t.Fatal("past the per-source cap")
+	}
+	if !a.take("192.0.2.2") {
+		t.Fatal("another source refused")
+	}
+	a.release("192.0.2.1")
+	if !a.take("192.0.2.1") {
+		t.Fatal("released slot not reusable")
+	}
+	for i := 0; i < maxPendingPerIP; i++ {
+		a.release("192.0.2.1")
+	}
+	a.release("192.0.2.2")
+	if a.total != 0 || len(a.perIP) != 0 {
+		t.Fatalf("leak: total %d, sources %d", a.total, len(a.perIP))
+	}
+}
+
+func TestProfileTuningScalingAndCrossTierInterop(t *testing.T) {
+	eco := profileTuning("eco")
+	turbo := profileTuning("turbo")
+	hyper := profileTuning("hyper")
+	if !(eco.pool < turbo.pool && turbo.pool < hyper.pool) {
+		t.Fatalf("pool must scale eco < turbo < hyper: %d / %d / %d", eco.pool, turbo.pool, hyper.pool)
+	}
+	if !(eco.conns < turbo.conns && turbo.conns < hyper.conns) {
+		t.Fatalf("conns must scale eco < turbo < hyper: %d / %d / %d", eco.conns, turbo.conns, hyper.conns)
+	}
+	if !(eco.smuxRecvBuf < turbo.smuxRecvBuf && turbo.smuxRecvBuf < hyper.smuxRecvBuf) {
+		t.Fatalf("smux buffers must scale eco < turbo < hyper")
+	}
+	if !(eco.kcpWindow < turbo.kcpWindow && turbo.kcpWindow < hyper.kcpWindow) {
+		t.Fatalf("KCP window must scale eco < turbo < hyper")
+	}
+	if eco.busyPoll || turbo.busyPoll || !hyper.busyPoll {
+		t.Fatalf("busyPoll must only be enabled on hyper")
+	}
+
+	// Cross-tier interop: Iran on ECO talking to Kharej on HYPER must pass traffic cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target := services(t)
+	tunPort, fwd := freePort(t), freePort(t)
+	st := &Stats{}
+	iran := Config{
+		Role: "iran", Transport: "tcpmux", Port: tunPort, Token: testToken, Profile: "eco",
+		Forwards: []Forward{{Listen: fwd, Target: target}}, Logf: t.Logf,
+	}
+	kharej := Config{
+		Role: "kharej", Transport: "tcpmux", Port: tunPort, RemoteIP: "127.0.0.1", Token: testToken, Profile: "hyper",
+		Logf: t.Logf,
+	}
+	go func() { _ = Run(ctx, iran, st) }()
+	time.Sleep(150 * time.Millisecond)
+	go func() { _ = Run(ctx, kharej, nil) }()
+	time.Sleep(250 * time.Millisecond)
+	roundTrip(t, fwd, 256<<10, false)
+}
+
+func TestUDPForwardRecoversWhileTCPConnectionStaysOpen(t *testing.T) {
+	target, tunPort, fwd := services(t), freePort(t), freePort(t)
+	busy, err := net.ListenUDP("udp", &net.UDPAddr{Port: fwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	iran := Config{Role: "iran", Transport: "tcpmux", Port: tunPort, Token: testToken,
+		Forwards: []Forward{{Listen: fwd, Target: target}}}
+	kharej := Config{Role: "kharej", Transport: "tcpmux", Port: tunPort, RemoteIP: "127.0.0.1", Token: testToken}
+	stats := &Stats{}
+	stopIran, stopKharej := make(chan struct{}), make(chan struct{})
+	go func() { defer close(stopIran); _ = Run(ctx, iran, stats) }()
+	go func() { defer close(stopKharej); _ = Run(ctx, kharej, nil) }()
+	t.Cleanup(func() { cancel(); <-stopIran; <-stopKharej })
+	for deadline := time.Now().Add(7 * time.Second); stats.Links.Load() == 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("tunnel did not connect")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(fwd))
+	tcp, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	echo := func(c net.Conn, msg string) error {
+		if _, err := io.WriteString(c, msg); err != nil {
+			return err
+		}
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, buf); err != nil {
+			return err
+		}
+		if string(buf) != msg {
+			return fmt.Errorf("echo = %q, want %q", buf, msg)
+		}
+		return nil
+	}
+	_ = tcp.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := echo(tcp, "before"); err != nil {
+		t.Fatal(err)
+	}
+	if err := busy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	for deadline := time.Now().Add(forwardRetryEvery + 2*time.Second); ; {
+		_ = udp.SetDeadline(time.Now().Add(200 * time.Millisecond))
+		if err := echo(udp, "recovered"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("UDP forwarding did not recover after port was released")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := echo(tcp, "after"); err != nil {
+		t.Fatalf("existing TCP flow: %v", err)
+	}
+}
+
+func TestPeerVerificationNeedsRecentTrafficAndLiveSession(t *testing.T) {
+	c := client{st: &Stats{}}
+	now := time.Now()
+	c.st.Links.Store(2)
+	if c.recentPeer(now) {
+		t.Fatal("link count alone verified the peer")
+	}
+	c.lastPeer.Store(now.UnixNano())
+	if !c.recentPeer(now.Add(time.Second)) {
+		t.Fatal("fresh handshake ignored")
+	}
+	if c.recentPeer(now.Add(time.Minute)) {
+		t.Fatal("silent peer remained verified")
+	}
+	c.st.Links.Store(0)
+	if c.recentPeer(now) {
+		t.Fatal("closed session still verified")
+	}
+}
+
+func TestRateLimiterEnforcesAggregateCapAcrossConcurrentStreamsAndAllow(t *testing.T) {
+	// 1 Mbps = 125,000 B/s. With 4 concurrent goroutines requesting 100 KB total
+	// after draining initial burst, aggregate duration must stay near the cap
+	// rather than bypassing it by 4x.
+	lim := newRateLimiter(1)
+	// Drain initial burst cleanly with non-blocking Allow.
+	allowed := 0
+	for lim.Allow(1024) {
+		allowed += 1024
+	}
+	if allowed == 0 || allowed > lim.burst+1024 {
+		t.Fatalf("initial burst allowed %d bytes (burst=%d)", allowed, lim.burst)
+	}
+	if lim.Allow(1024) {
+		t.Fatal("Allow succeeded after burst was exhausted")
+	}
+
+	const workers = 4
+	const perWorker = 16 << 10 // 64 KiB aggregate => ~524ms at 1 Mbps
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := lim.WaitContext(context.Background(), perWorker); err != nil {
+				t.Errorf("WaitContext: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	// 64 KiB at 125 KB/s should take ~524ms (definitely > 350ms; 4x bypass would be ~130ms).
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("concurrent WaitContext bypassed cap: 64 KiB took only %v at 1 Mbps", elapsed)
+	}
+}
+
+func TestListenUnixPermissionsAndServeLocalRejectsZeroPort(t *testing.T) {
+	base, err := os.MkdirTemp("", "mt-l4-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	dir := filepath.Join(base, "sub")
+	sock := filepath.Join(dir, "tg.sock")
+	ln, err := listenUnix(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("unix socket parent dir mode = %o, want 700", perm)
+	}
+	sockInfo, err := os.Stat(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := sockInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("unix socket mode = %o, want 600", perm)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &server{cfg: &Config{Transport: "tcp", Logf: t.Logf}, st: &Stats{}, ready: make(chan struct{})}
+	go s.serveLocal(ctx, ln)
+
+	u, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	_, _ = u.Write([]byte{0, 0}) // target port 0 must be rejected immediately
+	_ = u.SetReadDeadline(time.Now().Add(time.Second))
+	var b [1]byte
+	if _, err := u.Read(b[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("serveLocal port 0: got err=%v, want EOF", err)
+	}
+}
+
+type blockingOpenStreamMux struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (m *blockingOpenStreamMux) OpenStream() (net.Conn, error) {
+	close(m.entered)
+	<-m.release
+	return nil, errors.New("blocked")
+}
+func (m *blockingOpenStreamMux) AcceptStream() (net.Conn, error) { return nil, net.ErrClosed }
+func (m *blockingOpenStreamMux) CloseChan() <-chan struct{}      { return nil }
+func (m *blockingOpenStreamMux) Close() error                    { return nil }
+
+func TestServerTakeUnlocksBeforeOpenStream(t *testing.T) {
+	mux := &blockingOpenStreamMux{entered: make(chan struct{}), release: make(chan struct{})}
+	s := &server{
+		cfg:      &Config{Transport: "tcpmux"},
+		sessions: []muxSession{{sess: mux}},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = s.take()
+	}()
+	<-mux.entered
+	// s.mu must NOT be held while OpenStream is blocked in network I/O.
+	if !s.mu.TryLock() {
+		close(mux.release)
+		<-done
+		t.Fatal("server.take held s.mu while calling OpenStream")
+	}
+	s.mu.Unlock()
+	close(mux.release)
+	<-done
+}

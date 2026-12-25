@@ -1,0 +1,1462 @@
+// Package webpanel serves the authenticated management panel: tunnel status, create,
+// import, restart, delete, link test and kernel tuning.
+package webpanel
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"mintunn/pkg/catalog"
+	"mintunn/pkg/conntest"
+	"mintunn/pkg/notify"
+	"mintunn/pkg/sysinfo"
+	"mintunn/pkg/tunnel"
+	"mintunn/pkg/version"
+)
+
+//go:embed index.html
+var indexHTML []byte
+
+const (
+	sessionCookie          = "ct_session_v2"
+	maxBody                = 64 << 10
+	maxSettingsBody        = 128 << 10
+	maxSessionClockSkewSec = 60
+	loginFailures          = 5
+	loginLockout           = 5 * time.Minute
+	loginDecayWindow       = 15 * time.Minute
+	globalLoginFailures    = 25
+	globalLoginLockout     = 5 * time.Minute
+	maxLimiterEntries      = 10000
+	maxUsedTgTokens        = 4096
+	tgMiniAppCacheTTL      = 30 * time.Second
+)
+
+type Server struct {
+	storeDir       string
+	listenAddr     string
+	sessionKey     [32]byte
+	authGeneration atomic.Uint64
+	mu             sync.Mutex // serializes changes to state.json and systemd
+	limiter        loginLimiter
+	sampler        sysinfo.Sampler
+	configMu       sync.RWMutex
+	panelConfig    PanelConfig
+	configErr      error
+	workCtxMu      sync.RWMutex
+	workCtx        context.Context
+	totpMu         sync.Mutex
+	lastTOTPStep   int64
+	pendingTOTP    string
+	pendingTOTPExp time.Time
+	tgReplayMu     sync.Mutex
+	usedTgTokens   map[string]time.Time
+	minTgAuthUnix  atomic.Int64
+	tgMiniAppMu    sync.Mutex
+	tgMiniAppVal   bool
+	tgMiniAppExp   time.Time
+	tgMiniAppPath  string
+	mtuProbeSlot   chan struct{}
+	mtuProbeMu     sync.Mutex
+	mtuProbeTimes  []time.Time
+	reload         chan struct{}
+	testSlot       chan struct{}
+	tests          map[string]*testDeployment
+	testMu         sync.Mutex
+	responder      *testResponder
+	jobMu          sync.Mutex
+	jobs           map[string]*linkTestJob
+	peers          peerStatusCache
+	telemetryMu    sync.Mutex
+	telemetry      *telemetryState
+	versionMu      sync.Mutex
+	updateMu       sync.Mutex
+	versionCached  versionStatus
+	versionChecked time.Time
+	versionRepo    string
+	sampling       atomic.Bool // the background sampler feeds the charts
+	bench          benchState  // the last tunnel benchmark
+}
+
+func NewServer(storeDir, listenAddr string) *Server {
+	s := &Server{storeDir: storeDir, listenAddr: listenAddr, limiter: loginLimiter{fails: map[string]*failure{}}}
+	_, entropyErr := rand.Read(s.sessionKey[:])
+	s.panelConfig, s.configErr = LoadConfig(storeDir)
+	s.configErr = errors.Join(s.configErr, entropyErr)
+	s.reload = make(chan struct{}, 1)
+	s.testSlot = make(chan struct{}, 1)
+	s.mtuProbeSlot = make(chan struct{}, 2)
+	s.tests = make(map[string]*testDeployment)
+	s.jobs = make(map[string]*linkTestJob)
+	s.usedTgTokens = make(map[string]time.Time)
+	s.telemetry = newTelemetryState()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("GET /api/session", s.handleSession)
+	mux.HandleFunc("POST /api/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/telegram", s.handleTelegramAuth)
+	mux.HandleFunc("POST /api/logout", s.auth(s.handleLogout))
+	mux.HandleFunc("GET /api/overview", s.auth(s.handleOverview))
+	mux.HandleFunc("GET /api/version", s.auth(s.handleVersion))
+	mux.HandleFunc("GET /api/self-update", s.auth(s.handleSelfUpdate))
+	mux.HandleFunc("POST /api/self-update", s.auth(s.handleSelfUpdate))
+	mux.HandleFunc("POST /api/tunnels", s.auth(s.handleCreate))
+	mux.HandleFunc("PUT /api/tunnels/{name}", s.auth(s.handleUpdate))
+	mux.HandleFunc("POST /api/tunnels/{name}/peer", s.auth(s.handleSetPeer))
+	mux.HandleFunc("DELETE /api/tunnels/{name}", s.auth(s.handleDelete))
+	mux.HandleFunc("POST /api/tunnels/{name}/restart", s.auth(s.handleRestart))
+	mux.HandleFunc("POST /api/tunnels/{name}/start", s.auth(s.handleStart))
+	mux.HandleFunc("POST /api/tunnels/{name}/stop", s.auth(s.handleStop))
+	mux.HandleFunc("POST /api/tunnels/{name}/quota/reset", s.auth(s.handleQuotaReset))
+	mux.HandleFunc("POST /api/tunnels/{name}/quota/add", s.auth(s.handleQuotaAdd))
+	mux.HandleFunc("GET /api/tunnels/{name}/logs", s.auth(s.handleLogs))
+	mux.HandleFunc("POST /api/restart-all", s.auth(s.handleRestartAll))
+	mux.HandleFunc("GET /api/health", s.auth(s.handleHealth))
+	mux.HandleFunc("GET /api/backup", s.auth(s.handleBackup))
+	mux.HandleFunc("POST /api/backup/restore", s.auth(s.handleRestore))
+	mux.HandleFunc("POST /api/import", s.auth(s.handleImport))
+	mux.HandleFunc("GET /api/hostips", s.auth(s.handleHostIPs))
+	mux.HandleFunc("GET /api/mtu", s.auth(s.handleMTU))
+	mux.HandleFunc("POST /api/mtu/probe", s.auth(s.handleMTUProbe))
+	mux.HandleFunc("POST /api/linktest", s.auth(s.handleLinkTest))
+	mux.HandleFunc("POST /api/linktest/server/start", s.auth(s.handleTestServerStart))
+	mux.HandleFunc("GET /api/linktest/server", s.auth(s.handleTestServerStatus))
+	mux.HandleFunc("POST /api/linktest/server/stop", s.auth(s.handleTestServerStop))
+	mux.HandleFunc("POST /api/linktest/jobs", s.auth(s.handleLinkTestStart))
+	mux.HandleFunc("GET /api/linktest/jobs/{id}", s.auth(s.handleLinkTestJob))
+	mux.HandleFunc("GET /api/linktest/jobs/{id}/stream", s.auth(s.handleLinkTestStream))
+	mux.HandleFunc("POST /api/linktest/jobs/{id}/stop", s.auth(s.handleLinkTestStop))
+	mux.HandleFunc("POST /api/optimize", s.auth(s.handleOptimize))
+	mux.HandleFunc("GET /api/auto-refresh", s.auth(s.handleAutoRefresh))
+	mux.HandleFunc("POST /api/auto-refresh", s.auth(s.handleAutoRefresh))
+	mux.HandleFunc("GET /api/proxy", s.auth(s.handleProxy))
+	mux.HandleFunc("GET /api/telegram", s.auth(s.handleTelegram))
+	mux.HandleFunc("POST /api/telegram", s.auth(s.handleTelegram))
+	mux.HandleFunc("POST /api/telegram/test", s.auth(s.handleTelegramTest))
+	mux.HandleFunc("GET /api/bench", s.auth(s.handleBench))
+	mux.HandleFunc("POST /api/bench", s.auth(s.handleBench))
+	mux.HandleFunc("POST /api/proxy", s.auth(s.handleProxy))
+	mux.HandleFunc("GET /api/settings", s.auth(s.handleSettings))
+	mux.HandleFunc("POST /api/settings", s.auth(s.handleSettings))
+	mux.HandleFunc("POST /api/deploy-best", s.auth(s.handleDeployBest))
+	return s.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.configErr != nil {
+			writeJSON(w, 500, map[string]string{"error": "invalid panel configuration; inspect panel.json"})
+			return
+		}
+		c := s.config()
+		ipStr, proxied := requestClientInfo(r, c.TrustedProxies)
+		if !ipAllowedWithProxy(c.AllowedIPs, ipStr, proxied) {
+			http.NotFound(w, r)
+			return
+		}
+		if c.Domain != "" {
+			host := r.Host
+			if h, _, err := net.SplitHostPort(host); err == nil {
+				host = h
+			}
+			if !strings.EqualFold(host, c.Domain) {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		if r.URL.Path == c.BasePath && r.Method == http.MethodGet {
+			http.Redirect(w, r, c.BasePath+"/", http.StatusTemporaryRedirect)
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, c.BasePath+"/") {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if origin := r.Header.Get("Origin"); origin != "" {
+				u, err := url.Parse(origin)
+				scheme := "http"
+				if isHTTPSWithTrusted(r, c.TrustedProxies) {
+					scheme = "https"
+				}
+				if err != nil || !strings.EqualFold(u.Scheme, scheme) || normalizeHostPort(u.Host, scheme) != normalizeHostPort(r.Host, scheme) || u.Path != "" || u.User != nil {
+					writeJSON(w, 403, map[string]string{"error": "cross-origin request rejected"})
+					return
+				}
+			}
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mediaType != "application/json" {
+				writeJSON(w, 415, map[string]string{"error": "application/json is required"})
+				return
+			}
+		}
+		http.StripPrefix(c.BasePath, mux).ServeHTTP(w, r)
+	}))
+}
+
+func normalizeHostPort(hostPort, scheme string) string {
+	hostPort = strings.TrimSpace(hostPort)
+	defaultPort := "80"
+	if strings.EqualFold(scheme, "https") {
+		defaultPort = "443"
+	}
+	host, port, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		host = strings.Trim(hostPort, "[]")
+		port = defaultPort
+	}
+	if port == "" {
+		port = defaultPort
+	}
+	return net.JoinHostPort(strings.ToLower(strings.Trim(host, "[]")), port)
+}
+
+func (s *Server) baseContext() context.Context {
+	s.workCtxMu.RLock()
+	ctx := s.workCtx
+	s.workCtxMu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+// ListenAndServe defaults to HTTP. Valid custom certificates enable HTTPS.
+// Settings are applied after draining active requests; no systemd restart is needed.
+func (s *Server) ListenAndServe() error { return s.Serve(context.Background()) }
+
+// Serve supports graceful shutdown for supervised and embedded callers.
+func (s *Server) Serve(parent context.Context) error {
+	if s.configErr != nil {
+		return s.configErr
+	}
+	work, stopWork := context.WithCancel(parent)
+	s.workCtxMu.Lock()
+	s.workCtx = work
+	s.workCtxMu.Unlock()
+	defer func() {
+		s.stopAllTests()
+		stopWork()
+	}()
+	go s.background(work)
+	for {
+		c := s.config()
+		ln, err := net.Listen("tcp", s.listenAddr)
+		if err != nil {
+			return err
+		}
+		srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 6 * time.Minute, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 16 << 10}
+		if c.CertFile != "" {
+			pair, e := loadPanelCertificate(c)
+			if e != nil {
+				ln.Close()
+				return e
+			}
+			ln = tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}})
+		}
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(ln) }()
+		select {
+		case err = <-done:
+			return err
+		case <-parent.Done():
+			s.stopAllTests()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = srv.Shutdown(ctx)
+			cancel()
+			_ = srv.Close()
+			<-done
+			return parent.Err()
+		case <-s.reload:
+			s.stopAllTests()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			err = srv.Shutdown(ctx)
+			cancel()
+			if err != nil {
+				srv.Close()
+			}
+			<-done
+		}
+	}
+}
+
+// ListenAndServeTLS is retained for callers; transport now follows panel.json.
+func (s *Server) ListenAndServeTLS() error { return s.ListenAndServe() }
+
+func decodeJSON(r *http.Request, v any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return errors.New("invalid JSON payload")
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return errors.New("only one JSON value is allowed")
+	}
+	return nil
+}
+
+func remoteAddrIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return strings.Trim(strings.TrimSpace(r.RemoteAddr), "[]")
+	}
+	return strings.Trim(strings.TrimSpace(host), "[]")
+}
+
+func isTrustedProxy(remoteIP string, trusted []string) bool {
+	if len(trusted) == 0 {
+		return false
+	}
+	ip := net.ParseIP(strings.TrimSpace(remoteIP))
+	if ip == nil {
+		return false
+	}
+	nets, _, err := parseTrustedProxies(trusted)
+	if err != nil {
+		return false
+	}
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func requestClientInfo(r *http.Request, trusted []string) (string, bool) {
+	peer := remoteAddrIP(r)
+	if !isTrustedProxy(peer, trusted) {
+		return peer, false
+	}
+	nets, _, err := parseTrustedProxies(trusted)
+	if err != nil {
+		return peer, false
+	}
+	inTrusted := func(ip net.IP) bool {
+		for _, n := range nets {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		var fallback string
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
+			ip := net.ParseIP(cand)
+			if ip == nil {
+				continue
+			}
+			if !inTrusted(ip) {
+				return ip.String(), true
+			}
+			fallback = ip.String()
+		}
+		if fallback != "" {
+			return fallback, true
+		}
+	}
+	if xri := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); xri != "" {
+		if ip := net.ParseIP(xri); ip != nil {
+			return ip.String(), true
+		}
+	}
+	proxied := r.Header.Get("X-Forwarded-Proto") != "" || r.Header.Get("Forwarded") != ""
+	return peer, proxied
+}
+
+func isHTTPSWithTrusted(r *http.Request, trusted []string) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if isTrustedProxy(remoteAddrIP(r), trusted) &&
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return true
+	}
+	return false
+}
+
+func isHTTPS(r *http.Request) bool {
+	return r != nil && r.TLS != nil
+}
+
+func (s *Server) isHTTPS(r *http.Request) bool {
+	return isHTTPSWithTrusted(r, s.config().TrustedProxies)
+}
+
+func (s *Server) clientInfo(r *http.Request) (string, bool) {
+	return requestClientInfo(r, s.config().TrustedProxies)
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	ip, _ := s.clientInfo(r)
+	return ip
+}
+
+func (s *Server) invalidateTelegramMiniAppCache() {
+	s.tgMiniAppMu.Lock()
+	s.tgMiniAppExp = time.Time{}
+	s.tgMiniAppMu.Unlock()
+}
+
+func (s *Server) computeTelegramMiniAppEnabled() bool {
+	cfg, err := notify.LoadConfig()
+	if err != nil || !cfg.Configured() {
+		return false
+	}
+	if raw := strings.TrimSpace(cfg.MiniAppURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" && u.User == nil {
+			if strings.EqualFold(u.Scheme, "https") {
+				return true
+			}
+			if strings.EqualFold(u.Scheme, "http") {
+				return false
+			}
+		}
+	}
+	pc := s.config()
+	return strings.TrimSpace(pc.BasePath) != "" && strings.TrimSpace(pc.Domain) != "" && strings.TrimSpace(pc.CertFile) != ""
+}
+
+func (s *Server) telegramMiniAppEnabled() bool {
+	now := time.Now()
+	cfgPath := notify.ConfigPath
+	s.tgMiniAppMu.Lock()
+	if s.tgMiniAppPath == cfgPath && now.Before(s.tgMiniAppExp) {
+		val := s.tgMiniAppVal
+		s.tgMiniAppMu.Unlock()
+		return val
+	}
+	s.tgMiniAppMu.Unlock()
+
+	val := s.computeTelegramMiniAppEnabled()
+
+	s.tgMiniAppMu.Lock()
+	s.tgMiniAppVal = val
+	s.tgMiniAppPath = cfgPath
+	s.tgMiniAppExp = time.Now().Add(tgMiniAppCacheTTL)
+	s.tgMiniAppMu.Unlock()
+	return val
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	panel := servedPanel()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-store")
+		// No other site's window keeps a handle on the panel, no other origin
+		// may embed its responses (unless Telegram Mini App is configured), and
+		// the page gets no device features.
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=(), payment=(), clipboard-read=()")
+		if s.isHTTPS(r) {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		frameAncestors := "'none'"
+		if s.telegramMiniAppEnabled() {
+			frameAncestors = "'self' https://web.telegram.org https://*.telegram.org"
+		} else {
+			h.Set("X-Frame-Options", "DENY")
+		}
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self' "+panel.styleHash+"; script-src 'self' "+panel.scriptHash+"; connect-src 'self'; img-src 'self' data:; media-src 'self'; frame-ancestors "+frameAncestors+"; form-action 'self'; base-uri 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) sign(code string) string {
+	mac := hmac.New(sha256.New, s.sessionKey[:])
+	mac.Write([]byte("mintunn-session|" + strconv.FormatUint(s.authGeneration.Load(), 10) + "|" + code))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) csrfForSession(sessionValue string) string {
+	mac := hmac.New(sha256.New, s.sessionKey[:])
+	mac.Write([]byte("csrf|" + sessionValue))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func panelCookieNameScheme(r *http.Request, basePath string, https bool) string {
+	scheme := "http"
+	if https {
+		scheme = "https"
+	}
+	sum := sha256.Sum256([]byte(scheme + "|" + strings.ToLower(r.Host) + "|" + basePath))
+	return sessionCookie + "_" + hex.EncodeToString(sum[:12])
+}
+
+// Browsers share cookies between ports and refuse an insecure cookie that
+// overlaps an existing Secure cookie. Isolate panels and HTTP/HTTPS sessions so
+// an old HTTPS ct_session cookie cannot prevent login after the HTTP migration.
+func panelCookieName(r *http.Request, basePath string) string {
+	return panelCookieNameScheme(r, basePath, isHTTPS(r))
+}
+
+func (s *Server) panelCookieName(r *http.Request, basePath string) string {
+	return panelCookieNameScheme(r, basePath, s.isHTTPS(r))
+}
+
+func (s *Server) clearSessionCookieWithHTTPS(w http.ResponseWriter, r *http.Request, basePath string, https bool) {
+	sameSite := http.SameSiteStrictMode
+	if https && s.telegramMiniAppEnabled() {
+		sameSite = http.SameSiteNoneMode
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     panelCookieNameScheme(r, basePath, https),
+		Path:     basePath + "/",
+		HttpOnly: true,
+		Secure:   https,
+		SameSite: sameSite,
+		MaxAge:   -1,
+	})
+}
+
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request, basePath string) {
+	s.clearSessionCookieWithHTTPS(w, r, basePath, s.isHTTPS(r))
+}
+
+func (s *Server) session(r *http.Request) (*http.Cookie, error) {
+	return r.Cookie(s.panelCookieName(r, s.config().BasePath))
+}
+
+func (s *Server) newSession(code string) string {
+	dur := s.config().sessionDuration()
+	expiry := strconv.FormatInt(time.Now().Add(dur).Unix(), 10)
+	return expiry + "." + s.sign(code+"|"+expiry)
+}
+
+func (s *Server) validSession(value, code string) bool {
+	expiry, signature, ok := strings.Cut(value, ".")
+	if !ok {
+		return false
+	}
+	n, err := strconv.ParseInt(expiry, 10, 64)
+	now := time.Now().Unix()
+	maxSec := int64(s.config().sessionDuration().Seconds()) + maxSessionClockSkewSec
+	if err != nil || n <= now || n > now+maxSec {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(signature), []byte(s.sign(code+"|"+expiry))) == 1
+}
+
+func (s *Server) verifyAndConsumeTOTP(secret, code string, now time.Time) bool {
+	s.totpMu.Lock()
+	defer s.totpMu.Unlock()
+	step, ok := VerifyTOTPStep(secret, code, now)
+	if !ok || step <= s.lastTOTPStep {
+		return false
+	}
+	s.lastTOTPStep = step
+	return true
+}
+
+func (s *Server) pruneUsedTgTokensLocked(now time.Time) {
+	for k, exp := range s.usedTgTokens {
+		if now.After(exp) {
+			delete(s.usedTgTokens, k)
+		}
+	}
+}
+
+func (s *Server) isTgTokenUsed(key string, now time.Time) bool {
+	s.tgReplayMu.Lock()
+	defer s.tgReplayMu.Unlock()
+	exp, ok := s.usedTgTokens[key]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(s.usedTgTokens, key)
+		return false
+	}
+	return true
+}
+
+func (s *Server) consumeTgToken(key string, exp, now time.Time) bool {
+	s.tgReplayMu.Lock()
+	defer s.tgReplayMu.Unlock()
+	if s.usedTgTokens == nil {
+		s.usedTgTokens = make(map[string]time.Time)
+	}
+	if prevExp, ok := s.usedTgTokens[key]; ok {
+		if !now.After(prevExp) {
+			return false
+		}
+		delete(s.usedTgTokens, key)
+	}
+	if len(s.usedTgTokens) >= maxUsedTgTokens {
+		s.pruneUsedTgTokensLocked(now)
+	}
+	if len(s.usedTgTokens) >= maxUsedTgTokens {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, e := range s.usedTgTokens {
+			if first || e.Before(oldestExp) {
+				oldestKey, oldestExp, first = k, e, false
+			}
+		}
+		if !first {
+			delete(s.usedTgTokens, oldestKey)
+		}
+	}
+	s.usedTgTokens[key] = exp
+	return true
+}
+
+func (s *Server) store() (*catalog.Store, error) { return catalog.LoadStore(s.storeDir) }
+
+func bodyLimitForRequest(r *http.Request) int64 {
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/api/backup/restore":
+			return tunnel.MaxBackupBytes
+		case "/api/settings":
+			return maxSettingsBody
+		}
+	}
+	return maxBody
+}
+
+// auth requires a valid session cookie; state-changing requests also need the per-session CSRF header.
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.store()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		c, err := s.session(r)
+		if err != nil || !s.validSession(c.Value, st.PanelCode) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
+			subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(s.csrfForSession(c.Value))) != 1 {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid CSRF token"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, bodyLimitForRequest(r))
+		next(w, r)
+	}
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	p := servedPanel()
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("ETag", p.etag)
+	h.Set("Vary", "Accept-Encoding")
+	if r.Header.Get("If-None-Match") == p.etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && len(p.gz) > 0 {
+		h.Set("Content-Encoding", "gzip")
+		_, _ = w.Write(p.gz)
+		return
+	}
+	_, _ = w.Write(p.raw)
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// limiterKey is what the login limiter counts failures by: the address for
+// IPv4, the /64 for IPv6, since one host usually holds a whole /64 and could
+// otherwise get a fresh allowance from each of its addresses.
+func limiterKey(addr string) string {
+	ip := net.ParseIP(addr)
+	if ip == nil || ip.To4() != nil {
+		return addr
+	}
+	return (&net.IPNet{IP: ip.Mask(net.CIDRMask(64, 128)), Mask: net.CIDRMask(64, 128)}).String()
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := limiterKey(s.clientIP(r))
+	if wait := s.limiter.blocked(ip); wait > 0 {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": fmt.Sprintf("too many attempts, try again in %d s", int(wait.Seconds())+1)})
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+		TOTP string `json:"totp"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Code)), []byte(st.PanelCode)) != 1 {
+		s.limiter.fail(ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "wrong login code"})
+		return
+	}
+	cfg := s.config()
+	if cfg.TOTPEnabled {
+		if strings.TrimSpace(req.TOTP) == "" {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "2FA authenticator code required", "totp_required": true})
+			return
+		}
+		if !s.verifyAndConsumeTOTP(cfg.TOTPSecret, req.TOTP, time.Now()) {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid 2FA authenticator code", "totp_required": true})
+			return
+		}
+	}
+	s.limiter.reset(ip)
+	https := s.isHTTPS(r)
+	http.SetCookie(w, &http.Cookie{
+		Name: s.panelCookieName(r, cfg.BasePath), Value: s.newSession(st.PanelCode), Path: cfg.BasePath + "/",
+		HttpOnly: true, Secure: https, SameSite: http.SameSiteStrictMode, MaxAge: int(cfg.sessionDuration().Seconds()),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleTelegramAuth verifies EITHER:
+//  1. Telegram Mini App (WebApp) signed initData (HMAC-SHA256 with WebAppData), OR
+//  2. A signed short-lived single-use bot direct-login token (#tgToken=...) generated
+//     for plain HTTP panels where Telegram forbids in-app web_app iframes.
+//
+// In both cases it confirms admin membership, enforces login rate limits,
+// enforces TOTP 2FA when enabled, prevents replay, and issues a panel session cookie.
+func (s *Server) handleTelegramAuth(w http.ResponseWriter, r *http.Request) {
+	ip := limiterKey(s.clientIP(r))
+	if wait := s.limiter.blocked(ip); wait > 0 {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": fmt.Sprintf("too many attempts, try again in %d s", int(wait.Seconds())+1)})
+		return
+	}
+	var req struct {
+		InitData string `json:"init_data"`
+		Token    string `json:"token"`
+		TOTP     string `json:"totp"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	if err := decodeJSON(r, &req); err != nil || (strings.TrimSpace(req.InitData) == "" && strings.TrimSpace(req.Token) == "") {
+		s.limiter.fail(ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid Telegram auth payload"})
+		return
+	}
+	tgCfg, err := notify.LoadConfig()
+	if err != nil || !tgCfg.Configured() {
+		s.limiter.fail(ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Telegram bot is not configured"})
+		return
+	}
+	now := time.Now()
+	https := s.isHTTPS(r)
+	var (
+		user      notify.WebAppUser
+		replayKey string
+		replayExp time.Time
+	)
+	authMode := "telegram"
+	if strings.TrimSpace(req.InitData) != "" {
+		u, err := notify.VerifyInitData(req.InitData, tgCfg.Token, tgCfg.AdminIDs(), now, notify.DefaultInitDataMaxAge)
+		if err != nil {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized Telegram Mini App session"})
+			return
+		}
+		vals, err := url.ParseQuery(req.InitData)
+		if err != nil {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized Telegram Mini App session"})
+			return
+		}
+		authDate, err := strconv.ParseInt(strings.TrimSpace(vals.Get("auth_date")), 10, 64)
+		hash := strings.ToLower(strings.TrimSpace(vals.Get("hash")))
+		if err != nil || authDate < s.minTgAuthUnix.Load() || hash == "" {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Telegram Mini App session expired; reopen from bot"})
+			return
+		}
+		user = u
+		replayKey = "init:" + hash
+		replayExp = time.Unix(authDate, 0).Add(notify.DefaultInitDataMaxAge + 2*time.Minute)
+	} else {
+		if https && s.telegramMiniAppEnabled() {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "direct login tokens are disabled when HTTPS Mini App is enabled"})
+			return
+		}
+		genStr := strconv.FormatUint(s.authGeneration.Load(), 10)
+		uid, jti, err := notify.VerifyPanelLoginTokenWithGen(req.Token, tgCfg.Token, genStr, tgCfg.AdminIDs(), now)
+		if err != nil {
+			uid, jti, err = notify.VerifyPanelLoginTokenWithNonce(req.Token, tgCfg.Token, tgCfg.AdminIDs(), now)
+		}
+		if err != nil {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "expired or invalid Telegram panel login link"})
+			return
+		}
+		parts := strings.Split(strings.TrimSpace(req.Token), ".")
+		expSec, _ := strconv.ParseInt(parts[1], 10, 64)
+		user = notify.WebAppUser{ID: uid}
+		authMode = "telegram-link"
+		replayKey = "jti:" + jti
+		replayExp = time.Unix(expSec, 0).Add(time.Minute)
+	}
+	if s.isTgTokenUsed(replayKey, now) {
+		s.limiter.fail(ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Telegram login token has already been used"})
+		return
+	}
+	cfg := s.config()
+	if cfg.TOTPEnabled {
+		if strings.TrimSpace(req.TOTP) == "" {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "2FA authenticator code required", "totp_required": true})
+			return
+		}
+		if !s.verifyAndConsumeTOTP(cfg.TOTPSecret, req.TOTP, now) {
+			s.limiter.fail(ip)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid 2FA authenticator code", "totp_required": true})
+			return
+		}
+	}
+	if !s.consumeTgToken(replayKey, replayExp, now) {
+		s.limiter.fail(ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Telegram login token has already been used"})
+		return
+	}
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.limiter.reset(ip)
+	sameSite := http.SameSiteStrictMode
+	if https && authMode == "telegram" {
+		// Telegram Web / Desktop embeds Mini Apps in a cross-site iframe,
+		// where Secure + SameSite=None is required for session cookies.
+		// All mutating API routes remain protected by X-CSRF-Token + Origin.
+		sameSite = http.SameSiteNoneMode
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: s.panelCookieName(r, cfg.BasePath), Value: s.newSession(st.PanelCode), Path: cfg.BasePath + "/",
+		HttpOnly: true, Secure: https, SameSite: sameSite, MaxAge: int(cfg.sessionDuration().Seconds()),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"auth":       authMode,
+		"user_id":    user.ID,
+		"username":   user.Username,
+		"first_name": user.FirstName,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	s.stopAllTests()
+	s.authGeneration.Add(1)
+	s.minTgAuthUnix.Store(time.Now().Unix())
+	s.clearSessionCookie(w, r, s.config().BasePath)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+type tunnelView struct {
+	catalog.TunnelConfig
+	Family              string           `json:"family"`
+	Legacy              bool             `json:"legacy,omitempty"`
+	LiveProfile         string           `json:"live_profile,omitempty"`
+	Status              tunnel.Status    `json:"status"`
+	Quota               tunnel.QuotaInfo `json:"quota"`
+	State               string           `json:"state"`
+	PendingPeerIdentity bool             `json:"pending_peer_identity,omitempty"`
+	SetupLink           string           `json:"setup_link"`
+	SetupCmd            string           `json:"setup_cmd"`
+	MikroTik            string           `json:"mikrotik"`
+}
+
+func state(s tunnel.Status) string {
+	switch {
+	case s.Up():
+		return "up"
+	case s.Service == "active":
+		return "awaiting peer"
+	default:
+		return s.Service
+	}
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	views := make([]tunnelView, 0, len(st.Tunnels))
+	statuses := tunnel.GetStatusesWithUptime(st.Tunnels)
+	s.peers.applyContext(s.baseContext(), st.Tunnels, statuses, tunnel.VerifyPeers)
+	for i, t := range st.Tunnels {
+		t.Profile = catalog.EffectiveProfile(t)
+		link, _ := catalog.EncodeSetupLink(t)
+		m, _ := catalog.LookupMethod(t.Method)
+		status := statuses[i]
+		views = append(views, tunnelView{
+			TunnelConfig: t, Family: string(m.Family), Legacy: m.Legacy, LiveProfile: tunnel.LiveProfile(t), Status: status, Quota: tunnel.QuotaStatus(t), State: state(status),
+			PendingPeerIdentity: t.StreamTLS && !tunnel.IsPassivePeer(t) && t.StreamPin == "",
+			SetupLink:           link, SetupCmd: catalog.OneLineInstallCommand(link), MikroTik: tunnel.MikroTik(t),
+		})
+	}
+	// Use the same cumulative readings as the tunnel rows. Archived traffic
+	// is already retired from those rows and must be added exactly once.
+	totalRx, totalTx := st.ArchivedRx, st.ArchivedTx
+	var recorded, count big.Int
+	recorded.SetUint64(totalRx)
+	recorded.Add(&recorded, count.SetUint64(totalTx))
+	known := true
+	for _, status := range statuses {
+		totalRx += status.RxBytes
+		totalTx += status.TxBytes
+		if status.TrafficUsable {
+			recorded.Add(&recorded, count.SetUint64(status.RxBytes))
+			recorded.Add(&recorded, count.SetUint64(status.TxBytes))
+		}
+		known = known && status.TrafficKnown
+	}
+	var recordedBytes *string
+	if known || recorded.Sign() > 0 {
+		// A JSON number would round byte counts above 2^53 in the browser.
+		decimal := recorded.String()
+		recordedBytes = &decimal
+	}
+	csrfTok := ""
+	if c, err := s.session(r); err == nil {
+		csrfTok = s.csrfForSession(c.Value)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":     version.Version,
+		"system":      s.sampler.Sample(),
+		"csrf_token":  csrfTok,
+		"methods":     catalog.Methods,
+		"new_methods": conntest.NewMethods,
+		"tunnels":     views,
+		"total_traffic": map[string]any{
+			"recorded_bytes": recordedBytes,
+			"partial":        !known,
+			"rx_bytes":       totalRx,
+			"tx_bytes":       totalTx,
+			"archived_rx":    st.ArchivedRx,
+			"archived_tx":    st.ArchivedTx,
+		},
+		"panel":     s.config().SafeView(),
+		"telemetry": s.currentTelemetry(views, time.Now()),
+	})
+}
+
+func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
+	var tc catalog.TunnelConfig
+	if err := decodeJSON(r, &tc); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid tunnel payload"})
+		return
+	}
+	tc.QuotaStopped = false
+	tc.QuotaOverride = false
+	if strings.TrimSpace(tc.LocalIP) == "" {
+		tc.LocalIP = defaultLocalIP(tc)
+	}
+	if tc.MTU == 0 && !tc.InterfaceLess() {
+		if m, ok := catalog.LookupMethod(tc.Method); ok && !m.L4() {
+			if underlay, detected := tunnel.DetectUnderlayMTU(tc.LocalIP, tc.RemoteIP); detected && underlay < 1500 {
+				tc.MTU = tunnel.DefaultMTUForConfig(tc, m, underlay)
+			}
+		}
+	}
+	if tc.Role == "kharej" && strings.TrimSpace(tc.Token) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a kharej tunnel needs the iran server's secret token (or use Add from link)"})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := tunnel.Create(st, &tc); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.applyAndRespond(w, tc)
+}
+
+func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var req struct {
+		catalog.TunnelConfig
+		SendRealClientIP *bool   `json:"send_real_client_ip"`
+		StreamTLS        *bool   `json:"stream_tls"`
+		QUICObfuscate    *bool   `json:"quic_obfuscate"`
+		QUICCongestion   *string `json:"quic_congestion"`
+		FECMode          *string `json:"fec_mode"`
+		FakeTCPHandshake *bool   `json:"faketcp_handshake"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid tunnel payload"})
+		return
+	}
+	tc := req.TunnelConfig
+	tc.Name = name
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	old, ok := st.Find(name)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tunnel not found"})
+		return
+	}
+	// Preserve server-managed and omitted fields across edits.
+	if tc.VNI == 0 {
+		tc.VNI = old.VNI
+	}
+	if strings.TrimSpace(tc.CarrierLocal6) == "" {
+		tc.CarrierLocal6 = old.CarrierLocal6
+	}
+	if strings.TrimSpace(tc.CarrierRemote6) == "" {
+		tc.CarrierRemote6 = old.CarrierRemote6
+	}
+	tc.QuotaOverride = old.QuotaOverride
+	if tc.QuotaGB <= 0 || (old.QuotaGB > 0 && tc.QuotaGB > old.QuotaGB) {
+		tc.QuotaStopped = false
+	} else {
+		tc.QuotaStopped = old.QuotaStopped
+	}
+	m, knownMethod := catalog.LookupMethod(tc.Method)
+	// Older clients omit the path lists. An explicit empty array clears that side.
+	if tc.LocalAlternates == nil {
+		tc.LocalAlternates = old.LocalAlternates
+	}
+	if tc.RemoteAlternates == nil {
+		tc.RemoteAlternates = old.RemoteAlternates
+	}
+	tc.SendRealClientIP = old.SendRealClientIP
+	if req.SendRealClientIP != nil {
+		tc.SendRealClientIP = *req.SendRealClientIP
+	}
+	if req.FECMode != nil {
+		tc.FECMode = *req.FECMode
+	} else if old.Method == m.Name && tc.SupportsAdaptiveFEC() {
+		tc.FECMode = old.FECMode
+	}
+	if req.FakeTCPHandshake != nil {
+		tc.FakeTCPHandshake = *req.FakeTCPHandshake
+	} else if old.Method == m.Name && m.Name == "faketcp" {
+		tc.FakeTCPHandshake = old.FakeTCPHandshake
+	}
+	if tc.FakeTCPRSTGuard == nil && old.Method == m.Name && m.Name == "faketcp" {
+		tc.FakeTCPRSTGuard = old.FakeTCPRSTGuard
+	}
+	if req.StreamTLS == nil {
+		// Older panels omit the opt-in and its settings when replacing a tunnel.
+		tc.StreamTLS = old.StreamTLS
+		if m.Name != catalog.MethodQUICDatagram {
+			tc.StreamPadding, tc.StreamJitterMS, tc.StreamEdge = old.StreamPadding, old.StreamJitterMS, old.StreamEdge
+		}
+	} else {
+		tc.StreamTLS = *req.StreamTLS
+	}
+	// Editing never replaces the paired listener's fingerprint. Import the listener's
+	// setup link to pair again, or let Save prepare a local listener identity.
+	tc.StreamPin = ""
+	if knownMethod {
+		if m.Name == catalog.MethodQUICDatagram {
+			tc.StreamTLS = true
+			if req.QUICObfuscate != nil {
+				tc.QUICObfuscate = *req.QUICObfuscate
+			} else if old.Method == m.Name {
+				tc.QUICObfuscate = old.QUICObfuscate
+			}
+			if req.QUICCongestion != nil {
+				tc.QUICCongestion = *req.QUICCongestion
+			} else if old.Method == m.Name {
+				tc.QUICCongestion = old.QUICCongestion
+			}
+		} else if req.StreamTLS == nil && m.Name != "wss" && m.Name != "wssmux" {
+			tc.StreamEdge = ""
+		}
+		if tc.StreamTLS && old.StreamTLS && !tunnel.IsPassivePeer(old) {
+			// For a supported protected stream, Reverse and role determine the
+			// listener. L4 defaults to Reverse unless explicitly marked DirectL4.
+			reverse := tc.Reverse
+			if m.L4() {
+				reverse = !tc.DirectL4
+			}
+			if reverse != (tc.Role == "iran") {
+				tc.StreamPin = old.StreamPin
+			}
+		}
+		if m.Legacy && m.Name != old.Method {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("method %q is deprecated and cannot be selected for new tunnels", m.Name))
+			return
+		}
+		if tc.Reverse && !old.Reverse && !m.L4() && !m.Crypt() && !m.SupportsFRP {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("reverse frp+ mode is only supported for core L3 methods (xgre, xgre-ip, 6to4, ipip, gre)"))
+			return
+		}
+	}
+	if tc.BackupMethod != "" && tc.BackupMethod != old.BackupMethod {
+		if bm, ok := catalog.LookupMethod(tc.BackupMethod); ok && bm.Legacy {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("backup method %q is deprecated; choose an active protocol", bm.Name))
+			return
+		}
+	}
+	if err := tunnel.Save(st, &tc); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.applyAndRespond(w, tc)
+}
+
+func (s *Server) handleSetPeer(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var req struct {
+		RemoteIP string `json:"remote_ip"`
+		ApplyAll bool   `json:"apply_all"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid peer IP payload"})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	existing, ok := st.Find(name)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tunnel not found"})
+		return
+	}
+	var updated []catalog.TunnelConfig
+	oldIP := existing.RemoteIP
+	if req.ApplyAll && tunnel.IsConcreteIP(oldIP) {
+		updated, err = tunnel.UpdatePeerMatching(st, oldIP, req.RemoteIP, existing.Role)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	} else {
+		tc, prev, err := tunnel.UpdatePeer(st, name, req.RemoteIP)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		oldIP = prev
+		updated = []catalog.TunnelConfig{tc}
+	}
+
+	var primary catalog.TunnelConfig
+	names := make([]string, 0, len(updated))
+	var applyErrs []string
+	for _, tc := range updated {
+		names = append(names, tc.Name)
+		if tc.Name == name {
+			primary = tc
+		}
+		if err := tunnel.Apply(tc); err != nil {
+			applyErrs = append(applyErrs, tc.Name+": "+err.Error())
+		}
+	}
+	if primary.Name == "" && len(updated) > 0 {
+		primary = updated[0]
+	}
+	link, _ := catalog.EncodeSetupLink(primary)
+	resp := map[string]any{
+		"ok":         len(applyErrs) == 0,
+		"name":       primary.Name,
+		"role":       primary.Role,
+		"old_ip":     oldIP,
+		"remote_ip":  primary.RemoteIP,
+		"updated":    names,
+		"token":      primary.Token,
+		"setup_link": link,
+		"setup_cmd":  catalog.OneLineInstallCommand(link),
+		"mikrotik":   tunnel.MikroTik(primary),
+	}
+	if len(applyErrs) > 0 {
+		resp["error"] = strings.Join(applyErrs, "; ")
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Link  string `json:"link"`
+		Name  string `json:"name"`
+		Index int    `json:"index"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	tc, err := catalog.DecodeSetupLink(req.Link)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Name != "" {
+		tc.Name = req.Name
+	}
+	if req.Index > 0 {
+		if req.Index > tunnel.MaxIndex {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("index must be 1-%d", tunnel.MaxIndex))
+			return
+		}
+		tunnel.ReassignIndex(&tc, req.Index)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := tunnel.Import(st, &tc); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.applyAndRespond(w, tc)
+}
+
+// applyAndRespond starts a saved tunnel. A start failure is reported but the
+// tunnel stays saved so it can be fixed and restarted. Tunnels stopped by
+// quota remain stopped until explicitly resumed or given more quota.
+func (s *Server) applyAndRespond(w http.ResponseWriter, tc catalog.TunnelConfig) {
+	if tc.QuotaStopped {
+		link, _ := catalog.EncodeSetupLink(tc)
+		resp := map[string]any{
+			"ok":            true,
+			"name":          tc.Name,
+			"quota_stopped": true,
+			"setup_link":    link,
+			"setup_cmd":     catalog.OneLineInstallCommand(link),
+			"token":         tc.Token,
+			"mikrotik":      tunnel.MikroTik(tc),
+		}
+		if tc.StreamTLS && tunnel.IsPassivePeer(tc) {
+			resp["stream_listener"] = true
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.startTunnel(tc))
+}
+
+func (s *Server) startTunnel(tc catalog.TunnelConfig) map[string]any {
+	link, _ := catalog.EncodeSetupLink(tc)
+	resp := map[string]any{"ok": true, "name": tc.Name, "setup_link": link, "setup_cmd": catalog.OneLineInstallCommand(link), "token": tc.Token, "mikrotik": tunnel.MikroTik(tc)}
+	if tc.StreamTLS && tunnel.IsPassivePeer(tc) {
+		resp["stream_listener"] = true
+	}
+	if err := tunnel.Apply(tc); err != nil {
+		resp["ok"] = false
+		if errors.Is(err, tunnel.ErrStreamPeerIdentityRequired) {
+			resp["pending_peer_identity"] = true
+			resp["error"] = err.Error()
+		} else {
+			resp["error"] = "saved, but starting failed: " + err.Error()
+		}
+	}
+	return resp
+}
+
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := tunnel.Remove(st, r.PathValue("name")); err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.store()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	name := r.PathValue("name")
+	tc, ok := st.Find(name)
+	switch {
+	case ok:
+		s.restartTunnels(w, []catalog.TunnelConfig{tc})
+	case name == "all": // panels before 0.4 restart everything through this name
+		s.restartTunnels(w, st.Tunnels)
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tunnel not found"})
+	}
+}
+
+func (s *Server) handleOptimize(w http.ResponseWriter, r *http.Request) {
+	if err := tunnel.Optimize(); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+type failure struct {
+	count    int
+	lastFail time.Time
+	until    time.Time
+}
+
+// loginLimiter blocks an IP for loginLockout after loginFailures wrong codes
+// and enforces a global lockout across all IPs for the single admin account.
+type loginLimiter struct {
+	mu     sync.Mutex
+	fails  map[string]*failure
+	global failure
+}
+
+func (l *loginLimiter) blocked(ip string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	var wait time.Duration
+	if now.Before(l.global.until) {
+		wait = l.global.until.Sub(now)
+	}
+	if f, ok := l.fails[ip]; ok {
+		if now.Before(f.until) {
+			if d := f.until.Sub(now); d > wait {
+				wait = d
+			}
+		} else if !f.lastFail.IsZero() && now.Sub(f.lastFail) > loginDecayWindow {
+			delete(l.fails, ip)
+		}
+	}
+	return wait
+}
+
+func (l *loginLimiter) fail(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if !l.global.lastFail.IsZero() && now.Sub(l.global.lastFail) > loginDecayWindow && !now.Before(l.global.until) {
+		l.global.count = 0
+	}
+	l.global.count++
+	l.global.lastFail = now
+	if l.global.count >= globalLoginFailures {
+		l.global.count = 0
+		l.global.until = now.Add(globalLoginLockout)
+	}
+
+	f, ok := l.fails[ip]
+	if !ok {
+		if l.fails == nil {
+			l.fails = map[string]*failure{}
+		}
+		if len(l.fails) >= maxLimiterEntries {
+			for key, entry := range l.fails {
+				if !now.Before(entry.until) && (entry.lastFail.IsZero() || now.Sub(entry.lastFail) > loginDecayWindow) {
+					delete(l.fails, key)
+				}
+			}
+		}
+		if len(l.fails) >= maxLimiterEntries {
+			var evictKey string
+			var evictTime time.Time
+			foundUnlocked := false
+			first := true
+			for key, entry := range l.fails {
+				locked := now.Before(entry.until)
+				if !locked {
+					if !foundUnlocked || entry.lastFail.Before(evictTime) {
+						evictKey, evictTime, foundUnlocked, first = key, entry.lastFail, true, false
+					}
+				} else if !foundUnlocked && (first || entry.lastFail.Before(evictTime)) {
+					evictKey, evictTime, first = key, entry.lastFail, false
+				}
+			}
+			if !first {
+				delete(l.fails, evictKey)
+			}
+		}
+		f = &failure{}
+		l.fails[ip] = f
+	} else if !f.lastFail.IsZero() && now.Sub(f.lastFail) > loginDecayWindow && !now.Before(f.until) {
+		f.count = 0
+	}
+	f.count++
+	f.lastFail = now
+	if f.count >= loginFailures {
+		f.count = 0
+		f.until = now.Add(loginLockout)
+	}
+}
+
+func (l *loginLimiter) reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.fails, ip)
+	l.global.count = 0
+}

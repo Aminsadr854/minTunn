@@ -1,0 +1,13 @@
+/bin/
+/dist/
+*.test
+*.out
+release.bat
+._*
+.DS_Store
+
+/graphify-out/
+/test-results/
+__pycache__/
+README_HANDOFF.md
+AUDIT_FA.md

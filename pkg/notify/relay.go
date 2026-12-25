@@ -1,0 +1,132 @@
+package notify
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"sync"
+	"time"
+
+	"mintunn/pkg/tgrelay"
+)
+
+// RelayRoutes returns all candidate routes through which an Iran server can
+// reach a Kharej server's relay (L3/L2 tunnel IPs and L4 Unix sockets).
+func RelayRoutes(storeDir string) []tgrelay.Route {
+	return tgrelay.IranRoutes(storeDir)
+}
+
+const maxRelayDialBudget = 12 * time.Second
+
+// Via configures b so that when direct connections fail or when routes returns
+// tunnel relay routes (on an Iran server), connections to api.telegram.org:443
+// are dialed through those tunnel routes, caching the last working route.
+func (b *Bot) Via(routes func() []tgrelay.Route) *Bot {
+	if b == nil || routes == nil {
+		return b
+	}
+	var mu sync.Mutex
+	var good tgrelay.Route
+
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
+	base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		list := routes()
+		if len(list) == 0 {
+			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
+		}
+		relayCtx, cancelRelay := context.WithTimeout(ctx, maxRelayDialBudget)
+		defer cancelRelay()
+		mu.Lock()
+		cached := good
+		mu.Unlock()
+		triedCached := false
+		var lastErr error
+		if cached.Addr != "" {
+			for _, r := range list {
+				if r == cached {
+					triedCached = true
+					if c, err := tgrelay.Dial(relayCtx, cached); err == nil {
+						return c, nil
+					} else {
+						lastErr = err
+					}
+					break
+				}
+			}
+		}
+		for _, r := range list {
+			if relayCtx.Err() != nil {
+				break
+			}
+			if triedCached && r == cached {
+				continue
+			}
+			c, err := tgrelay.Dial(relayCtx, r)
+			if err == nil {
+				mu.Lock()
+				good = r
+				mu.Unlock()
+				return c, nil
+			}
+			lastErr = err
+		}
+		// Fallback to direct if all tunnel routes failed (e.g. if Telegram is reachable directly).
+		if ctx.Err() == nil {
+			if c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr); err == nil {
+				return c, nil
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, &url.Error{Op: "dial", URL: addr, Err: net.ErrClosed}
+	}
+	b.hc = &http.Client{Timeout: 40 * time.Second, Transport: base, CheckRedirect: refuseRedirect}
+	return b
+}
+
+// SendTest sends a test message using the saved config in ConfigPath, routing
+// through storeDir's tunnels when this is an Iran server.
+func SendTest(ctx context.Context, storeDir string) error {
+	c, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	targets := c.AlertTargets()
+	if !c.Configured() || len(targets) == 0 {
+		return os.ErrNotExist
+	}
+	host, _ := os.Hostname()
+	bot := NewBot(c.Token).Via(func() []tgrelay.Route { return RelayRoutes(storeDir) })
+	defer bot.CloseIdleConnections()
+	lang := c.Lang
+	if lang != "en" {
+		lang = "fa"
+	}
+	text := tr(lang, "test", esc(host)) + "\n/start"
+	n := New(storeDir, nil, nil)
+	n.reload()
+	if n.bot != nil {
+		defer n.bot.CloseIdleConnections()
+	}
+	if n.premiumEmojiEligible(bot) {
+		n.ensureEmojiPack(ctx, bot)
+		text = n.upgradeHTML(text)
+	}
+	var lastErr error
+	sentAny := false
+	for _, chat := range targets {
+		if _, err := bot.Send(ctx, chat, text, nil); err != nil {
+			lastErr = err
+		} else {
+			sentAny = true
+		}
+	}
+	if !sentAny {
+		return lastErr
+	}
+	return nil
+}

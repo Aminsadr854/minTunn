@@ -1,0 +1,17 @@
+[Unit]
+Description=minTunn kernel tunnel %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/mintunn/mintunn-kernel up %i
+ExecStop=/usr/local/lib/mintunn/mintunn-kernel down %i
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

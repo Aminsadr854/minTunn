@@ -1,0 +1,30 @@
+minTunn
+Copyright (C) 2026 Aminsadr854.
+https://github.com/Aminsadr854/minTunn
+
+Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
+See the LICENSE file for the full text.
+
+--------------------------------------------------------------------------------
+Upstream Attribution (AGPL-3.0 Section 7(b) & 7(e))
+--------------------------------------------------------------------------------
+
+minTunn is a hardened, independently branded fork with its own name and
+branding. In compliance with upstream AGPL-3.0 Section 7(b) attribution terms:
+
+  Based on C-Tunnel by CIAUB
+  https://github.com/CIAUB/C-Tunnel
+
+"C-Tunnel", the C-Tunnel name and logo are marks of CIAUB and are not used by
+minTunn.
+
+The Manage menu and the features behind it — Manage Tunnels, Status, Health
+Check, Exit Health, Tunnel Metrics, Restart All, Auto Refresh, the Built-in
+SOCKS5/HTTP Proxy and File Locations — as well as the Layer-4 reverse engine
+design and pkg/pck originate from BackPack (AGPL-3.0):
+
+  Based on BackPack by Amin Mohammadi (AminMGMT)
+  https://github.com/AminMGMT/BackPack
+
+"BackPack" is a mark of Amin Mohammadi (AminMGMT); minTunn is a separate
+project with its own name and is not BackPack.

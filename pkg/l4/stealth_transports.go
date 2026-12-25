@@ -1,0 +1,579 @@
+package l4
+
+import (
+	"context"
+	crand "crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+
+	"github.com/xtaci/kcp-go/v5"
+
+	"mintunn/pkg/catalog"
+	"mintunn/pkg/crypto"
+	"mintunn/pkg/dpi"
+	"mintunn/pkg/tcpmss"
+)
+
+func isDPIUDPTransport(t string) bool {
+	switch t {
+	case "game-dtls", "game-udp", "game-fec", "game-dup", "wg-stealth", "rudp-fec":
+		return true
+	}
+	return false
+}
+
+func isGamingDPITransport(t string) bool {
+	switch t {
+	case "game-dtls", "game-udp", "game-fec", "game-dup":
+		return true
+	}
+	return false
+}
+
+func hasDPIKCPFEC(transport string) bool {
+	return transport == "game-fec" || transport == "rudp-fec"
+}
+
+func directionalAEADLabels(transport, role string) (string, string) {
+	txDir, rxDir := transport+"|l4|iran->kharej", transport+"|l4|kharej->iran"
+	if role == "kharej" {
+		txDir, rxDir = rxDir, txDir
+	}
+	return txDir, rxDir
+}
+
+// stealthRecordConn wraps a stream net.Conn (TCP or WebSocket) with TLS 1.3
+// ApplicationData record framing [0x17, 0x03, 0x03, len(2B)] + AES-256-GCM.
+type stealthRecordConn struct {
+	net.Conn
+	tx, rx  *crypto.FastAEAD
+	padding uint8
+
+	wmu     sync.Mutex
+	wbuf    []byte
+	rmu     sync.Mutex
+	hdr     [5]byte
+	hdrN    int
+	bodyLen int
+	bodyN   int
+	rbuf    []byte
+	pending []byte
+}
+
+const stealthMaxChunk = 16000
+
+func newStealthRecordConn(c net.Conn, cfg *Config) (*stealthRecordConn, error) {
+	if cfg.sharedTX == nil {
+		return nil, errors.New("missing stealth stream send cipher")
+	}
+	_, rxDir := directionalAEADLabels(cfg.Transport, cfg.Role)
+	rx, err := crypto.NewFastAEAD(cfg.Token, rxDir)
+	if err != nil {
+		return nil, err
+	}
+	pad := uint8(min(max(cfg.Padding, 0), 64))
+	return &stealthRecordConn{
+		Conn:    c,
+		tx:      cfg.sharedTX,
+		rx:      rx,
+		padding: pad,
+		wbuf:    make([]byte, 0, 5+stealthMaxChunk+128),
+		rbuf:    make([]byte, 20480),
+	}, nil
+}
+
+func (s *stealthRecordConn) Write(p []byte) (int, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	total := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > stealthMaxChunk {
+			chunk = chunk[:stealthMaxChunk]
+		}
+		ct := s.tx.Seal(s.wbuf[:5], chunk, s.padding)
+		n := len(ct) - 5
+		if n > 0xffff {
+			return total, errors.New("stealth record overflow")
+		}
+		ct[0], ct[1], ct[2] = 0x17, 0x03, 0x03
+		binary.BigEndian.PutUint16(ct[3:5], uint16(n))
+		if _, err := s.Conn.Write(ct); err != nil {
+			return total, err
+		}
+		total += len(chunk)
+		p = p[len(chunk):]
+	}
+	return total, nil
+}
+
+func (s *stealthRecordConn) UnderlyingConn() net.Conn { return s.Conn }
+
+func (s *stealthRecordConn) CloseWrite() error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return closeWrite(s.Conn)
+}
+
+func (s *stealthRecordConn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	for len(s.pending) == 0 {
+		for s.hdrN < len(s.hdr) {
+			n, err := s.Conn.Read(s.hdr[s.hdrN:])
+			s.hdrN += n
+			if err != nil {
+				return 0, err
+			}
+		}
+		if s.bodyLen == 0 {
+			if s.hdr[0] != 0x17 || s.hdr[1] != 0x03 || s.hdr[2] != 0x03 {
+				return 0, errors.New("invalid stealth TLS record header")
+			}
+			rlen := int(binary.BigEndian.Uint16(s.hdr[3:5]))
+			if rlen <= 0 || rlen > cap(s.rbuf) {
+				return 0, errors.New("stealth record size out of bounds")
+			}
+			s.bodyLen = rlen
+			s.bodyN = 0
+		}
+		for s.bodyN < s.bodyLen {
+			n, err := s.Conn.Read(s.rbuf[s.bodyN:s.bodyLen])
+			s.bodyN += n
+			if err != nil {
+				if s.bodyN == s.bodyLen && errors.Is(err, io.EOF) {
+					break
+				}
+				return 0, err
+			}
+		}
+		frame := s.rbuf[:s.bodyLen]
+		s.hdrN = 0
+		s.bodyLen = 0
+		s.bodyN = 0
+		pt, err := s.rx.Open(nil, frame)
+		if err != nil {
+			return 0, err
+		}
+		s.pending = pt
+	}
+	n := copy(p, s.pending)
+	s.pending = s.pending[n:]
+	return n, nil
+}
+
+type stealthTCPListener struct {
+	ln  net.Listener
+	cfg *Config
+}
+
+func listenStealthTCP(cfg *Config, addr string) (listener, error) {
+	ln, err := tcpmss.Listen(addr)
+	if err != nil {
+		return nil, err
+	}
+	return &stealthTCPListener{ln: ln, cfg: cfg}, nil
+}
+
+func (l *stealthTCPListener) Accept() (net.Conn, error) {
+	c, err := l.ln.Accept()
+	if err != nil {
+		return nil, err
+	}
+	sc, err := newStealthRecordConn(c, l.cfg)
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return sc, nil
+}
+
+func (l *stealthTCPListener) Close() error { return l.ln.Close() }
+
+func dialStealthTCP(ctx context.Context, cfg *Config, addr string) (net.Conn, error) {
+	c, err := cfg.dialCarrierTCP(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	sc, err := newStealthRecordConn(c, cfg)
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return sc, nil
+}
+
+type stealthWSListener struct {
+	base listener
+	cfg  *Config
+}
+
+func listenStealthWS(cfg *Config, addr string) (listener, error) {
+	base, err := listenWS(cfg, addr)
+	if err != nil {
+		return nil, err
+	}
+	return &stealthWSListener{base: base, cfg: cfg}, nil
+}
+
+func (l *stealthWSListener) Accept() (net.Conn, error) {
+	c, err := l.base.Accept()
+	if err != nil {
+		return nil, err
+	}
+	sc, err := newStealthRecordConn(c, l.cfg)
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return sc, nil
+}
+
+func (l *stealthWSListener) Close() error { return l.base.Close() }
+
+func dialStealthWS(ctx context.Context, cfg *Config, addr string) (net.Conn, error) {
+	c, err := dialWS(ctx, cfg, addr)
+	if err != nil {
+		return nil, err
+	}
+	sc, err := newStealthRecordConn(c, cfg)
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return sc, nil
+}
+
+const fecMetaSlots = 64
+
+type fecGroupMeta struct {
+	group   uint32
+	shard   byte
+	hasData bool
+	addr    net.Addr
+}
+
+func fecAAD(group uint32, shard byte) [5]byte {
+	var aad [5]byte
+	binary.BigEndian.PutUint32(aad[0:4], group)
+	aad[4] = shard
+	return aad
+}
+
+// dpiPacketConn wraps a UDP socket with minTunn's DPI protocol framer,
+// AES-256-GCM sealing, optional 2+1 XOR-FEC (game-fec / rudp-fec), and
+// redundant dual-send deduplication (game-dup), exposing a clean net.PacketConn
+// for kcp-go with zero TUN interfaces.
+type dpiPacketConn struct {
+	// KCP must call our framed ReadFrom and WriteTo. Exposing the raw UDP
+	// socket methods instead makes its Linux batch path skip these hooks.
+	net.PacketConn
+	tx, rx  *crypto.FastAEAD
+	framer  *dpi.Framer
+	padding uint8
+	isFEC   bool
+	isDUP   bool
+
+	txMu      sync.Mutex
+	txOut     []byte
+	parityBuf []byte
+	parityOut []byte
+	fecEnc    *dpi.FECEncoder
+
+	rxMu        sync.Mutex
+	rxBuf       []byte
+	rxPlain     []byte
+	rxParity    []byte
+	rxRec       []byte
+	fecDec      *dpi.FECDecoder
+	fecMeta     [fecMetaSlots]fecGroupMeta
+	pendingData []byte
+	pendingAddr net.Addr
+}
+
+func newDPIPacketConn(uc *net.UDPConn, cfg *Config) (*dpiPacketConn, error) {
+	const bufSize = 4096
+	txDir, rxDir := directionalAEADLabels(cfg.Transport, cfg.Role)
+	tx := cfg.sharedTX
+	if tx == nil {
+		var err error
+		tx, err = crypto.NewFastAEAD(cfg.Token, txDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rx, err := crypto.NewFastAEAD(cfg.Token, rxDir)
+	if err != nil {
+		return nil, err
+	}
+	fr, err := dpi.NewFramer(dpi.Profile(cfg.Transport), cfg.Token)
+	if err != nil {
+		return nil, err
+	}
+	pad := uint8(min(max(cfg.Padding, 0), 64))
+	isFEC := hasDPIKCPFEC(cfg.Transport)
+	isDUP := cfg.Transport == "game-dup"
+	pc := &dpiPacketConn{
+		PacketConn: uc,
+		tx:         tx,
+		rx:         rx,
+		framer:     fr,
+		padding:    pad,
+		isFEC:      isFEC,
+		isDUP:      isDUP,
+		txOut:      make([]byte, bufSize),
+		rxBuf:      make([]byte, bufSize),
+		rxPlain:    make([]byte, 0, bufSize),
+	}
+	if isFEC {
+		pc.fecEnc = &dpi.FECEncoder{}
+		pc.fecDec = &dpi.FECDecoder{}
+		pc.parityBuf = make([]byte, bufSize)
+		pc.parityOut = make([]byte, bufSize)
+		pc.rxParity = make([]byte, 0, bufSize)
+		pc.rxRec = make([]byte, 0, bufSize)
+	}
+	return pc, nil
+}
+
+func (c *dpiPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.txMu.Lock()
+	defer c.txMu.Unlock()
+
+	hlen := c.framer.HeaderLen()
+	if c.isFEC {
+		hlen = 8
+	}
+	need := hlen + len(p) + c.tx.Overhead() + int(c.padding) + 32
+	if cap(c.txOut) < need {
+		c.txOut = make([]byte, need)
+	}
+
+	switch {
+	case c.isFEC:
+		group, shard := c.fecEnc.Next()
+		aad := fecAAD(group, shard)
+		ct := c.tx.SealWithAAD(c.txOut[hlen:hlen], p, c.padding, aad[:])
+		frame := c.txOut[:hlen+len(ct)]
+		dpi.PutRUDPHeader(frame[:8], group, shard, len(ct))
+		if _, err := c.PacketConn.WriteTo(frame, addr); err != nil {
+			return 0, err
+		}
+		if cap(c.parityBuf) < len(ct)+16 {
+			c.parityBuf = make([]byte, len(ct)+16)
+		}
+		if parity, pGroup := c.fecEnc.Commit(ct, c.parityBuf); parity != nil {
+			needParity := 8 + len(parity) + c.tx.Overhead() + 16
+			if cap(c.parityOut) < needParity {
+				c.parityOut = make([]byte, needParity)
+			}
+			paad := fecAAD(pGroup, dpi.ShardParity)
+			sealedParity := c.tx.SealWithAAD(c.parityOut[8:8], parity, 0, paad[:])
+			pf := c.parityOut[:8+len(sealedParity)]
+			dpi.PutRUDPHeader(pf[:8], pGroup, dpi.ShardParity, len(sealedParity))
+			_, _ = c.PacketConn.WriteTo(pf, addr)
+		}
+	case c.isDUP:
+		ct := c.tx.Seal(c.txOut[hlen:hlen], p, c.padding)
+		frame := c.txOut[:hlen+len(ct)]
+		c.framer.PutHeader(frame[:hlen], len(ct))
+		if _, err := c.PacketConn.WriteTo(frame, addr); err != nil {
+			return 0, err
+		}
+		if len(p) <= 300 {
+			_, _ = c.PacketConn.WriteTo(frame, addr)
+		}
+	default:
+		ct := c.tx.Seal(c.txOut[hlen:hlen], p, c.padding)
+		frame := c.txOut[:hlen+len(ct)]
+		c.framer.PutHeader(frame[:hlen], len(ct))
+		if _, err := c.PacketConn.WriteTo(frame, addr); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func (c *dpiPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	c.rxMu.Lock()
+	defer c.rxMu.Unlock()
+
+	if len(c.pendingData) > 0 {
+		n := copy(b, c.pendingData)
+		addr := c.pendingAddr
+		c.pendingData = nil
+		c.pendingAddr = nil
+		return n, addr, nil
+	}
+
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(c.rxBuf)
+		if err != nil {
+			return 0, nil, err
+		}
+		wire := c.rxBuf[:n]
+		if !c.isFEC {
+			payload, err := c.framer.Unwrap(wire)
+			if err != nil {
+				continue
+			}
+			// The authenticated sequence also rejects game-dup's second copy.
+			pt, err := c.rx.Open(c.rxPlain, payload)
+			if err != nil {
+				continue
+			}
+			return copy(b, pt), addr, nil
+		}
+		group, shard, payload, err := dpi.ParseRUDPHeader(wire)
+		if err != nil || group == 0 {
+			continue
+		}
+		if shard == dpi.ShardParity {
+			// Authenticate parity payload and bind (group, ShardParity) as AAD
+			// BEFORE touching fecDec so forged parity packets can never corrupt state.
+			paad := fecAAD(group, dpi.ShardParity)
+			parityPlain, err := c.rx.OpenWithAAD(c.rxParity[:0], payload, paad[:])
+			if err != nil {
+				continue
+			}
+			meta := c.fecMeta[group%fecMetaSlots]
+			rec := c.fecDec.OnParity(group, parityPlain)
+			if len(rec) == 0 {
+				continue
+			}
+			if meta.group != group || !meta.hasData || meta.addr == nil {
+				continue
+			}
+			missingAAD := fecAAD(group, meta.shard^1)
+			pt, err := c.rx.OpenWithAAD(c.rxPlain[:0], rec, missingAAD[:])
+			if err != nil {
+				continue
+			}
+			// Return the verified peer address associated with the data shard,
+			// never an unverified parity sender's address.
+			return copy(b, pt), meta.addr, nil
+		}
+		aad := fecAAD(group, shard)
+		pt, err := c.rx.OpenWithAAD(c.rxPlain[:0], payload, aad[:])
+		if err != nil {
+			continue
+		}
+		n = copy(b, pt)
+		c.fecMeta[group%fecMetaSlots] = fecGroupMeta{
+			group:   group,
+			shard:   shard,
+			hasData: true,
+			addr:    addr,
+		}
+		if rec := c.fecDec.OnData(group, shard, payload); len(rec) > 0 {
+			missingAAD := fecAAD(group, shard^1)
+			if recPT, err := c.rx.OpenWithAAD(c.rxRec[:0], rec, missingAAD[:]); err == nil && len(recPT) > 0 {
+				c.pendingData = recPT
+				c.pendingAddr = addr
+			}
+		}
+		return n, addr, nil
+	}
+}
+
+func dpiKCPMTU(transport string, padding int) int {
+	oh := 66
+	if m, ok := catalog.LookupMethod(transport); ok && m.Overhead > 0 {
+		oh = m.Overhead
+	}
+	if hasDPIKCPFEC(transport) {
+		oh += 29 // 4B XOR length header + 25B FastAEAD sealing on parity packets
+	}
+	mtu := 1480 - oh - max(padding, 0)
+	if mtu < 1200 {
+		mtu = 1200
+	}
+	if mtu > kcpUDPMTU {
+		mtu = kcpUDPMTU
+	}
+	return mtu
+}
+
+func listenDPIKCP(cfg *Config, addr string) (listener, error) {
+	uaddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	uc, err := net.ListenUDP("udp", uaddr)
+	if err != nil {
+		return nil, err
+	}
+	prof := cfg.tuning()
+	_ = uc.SetReadBuffer(prof.kcpSockBuf)
+	_ = uc.SetWriteBuffer(prof.kcpSockBuf)
+	gaming := isGamingDPITransport(cfg.Transport)
+	if gaming {
+		applyGamingUDPQoS(uc)
+	}
+	pc, err := newDPIPacketConn(uc, cfg)
+	if err != nil {
+		_ = uc.Close()
+		return nil, err
+	}
+	// Encryption & authentication are already performed by dpiPacketConn's FastAEAD.
+	ln, err := kcp.ServeConn(nil, 0, 0, pc)
+	if err != nil {
+		_ = uc.Close()
+		return nil, err
+	}
+	mtu := dpiKCPMTU(cfg.Transport, cfg.Padding)
+	if gaming {
+		return &kcpListener{ln: ln, conn: pc, mtu: mtu, window: prof.kcpGameWindow, interval: prof.kcpGameTick, gaming: true}, nil
+	}
+	return &kcpListener{ln: ln, conn: pc, mtu: mtu, window: prof.kcpWindow, interval: prof.kcpInterval}, nil
+}
+
+func dialDPIKCP(cfg *Config, addr string) (net.Conn, error) {
+	raddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	uc, err := net.ListenUDP(udpNetworkForIP(raddr.IP), cfg.Path.UDPSource(0))
+	if err != nil {
+		return nil, err
+	}
+	prof := cfg.tuning()
+	_ = uc.SetReadBuffer(prof.kcpSockBuf)
+	_ = uc.SetWriteBuffer(prof.kcpSockBuf)
+	gaming := isGamingDPITransport(cfg.Transport)
+	if gaming {
+		applyGamingUDPQoS(uc)
+	}
+	pc, err := newDPIPacketConn(uc, cfg)
+	if err != nil {
+		_ = uc.Close()
+		return nil, err
+	}
+	var conv [4]byte
+	if _, err := crand.Read(conv[:]); err != nil {
+		_ = uc.Close()
+		return nil, err
+	}
+	s, err := kcp.NewConn4(binary.LittleEndian.Uint32(conv[:]), raddr, nil, 0, 0, true, pc)
+	if err != nil {
+		_ = uc.Close()
+		return nil, err
+	}
+	mtu := dpiKCPMTU(cfg.Transport, cfg.Padding)
+	if gaming {
+		tuneKCPGaming(s, mtu, prof.kcpGameWindow, prof.kcpGameTick)
+		return &managedKCPConn{Conn: s}, nil
+	}
+	tuneKCP(s, mtu, prof.kcpWindow, prof.kcpInterval, false)
+	stop := startSessionPathCtl(s, pc, prof.kcpWindow, nil, nil)
+	return &managedKCPConn{Conn: s, stop: stop}, nil
+}
+
+func errUnknownTransport(t string) error { return fmt.Errorf("unknown transport %q", t) }

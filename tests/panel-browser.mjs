@@ -1,0 +1,1496 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFile, mkdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const preview = process.argv.includes('--preview');
+const versionSource = await readFile(new URL('../pkg/version/version.go', import.meta.url), 'utf8');
+const version = versionSource.match(/^var Version\s*=\s*"((\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9.-]+)?)"/m);
+assert.ok(version, 'Expected a semantic version in pkg/version/version.go');
+const [, displayVersion, major, minor, patch] = version;
+const fixtureNextVersion = `v${major}.${minor}.${Number(patch) + 1}`;
+const sourceHTML = (await readFile(new URL('../pkg/webpanel/index.html', import.meta.url), 'utf8')).replaceAll('{{PANEL_VERSION}}', displayVersion);
+const html = preview ? sourceHTML
+ .replace('<div class="workspace">', '<p class="hint" role="note">Local demo · Sample data</p><div class="workspace">')
+ .replace('Enter the login code shown in the CLI under Web Panel.', 'Local demo · Sample data. Sign in with the code local-browser-fixture.')
+ .replace('id="btn-check-update" class="btn" type="button">Check for update', 'id="btn-check-update" class="btn" type="button" disabled>Offline demo')
+ : sourceHTML;
+const hash = tag => "'sha256-" + createHash('sha256').update(html.split(`<${tag}>`)[1].split(`</${tag}>`)[0].replace(/\r\n?/g, '\n')).digest('base64') + "'";
+const fixtureCode = 'local-browser-fixture';
+let state;
+function reset() { state = { path: '/panel-browser-test', tunnels: [], createCalls: 0, deployCalls: 0, restartCalls: 0, updateCalls: 0, stopCalls: 0, startCalls: 0, restoreCalls: 0, failStart: false, awaitPeer: false, lastCreate: null, lastUpdate: null, lastRestore: null, listener: false, jobStarted: false }; }
+reset();
+const config = () => ({ base_path: state.path, domain: '', cert_file: '', key_file: '' });
+function series(rx, tx, index = 0) {
+ const history = (rate, phase) => Array.from({length: 60}, (_, i) => {
+  if (i === 59) return rate;
+  const wave = 0.64 + 0.21 * Math.sin(i * 0.29 + phase) + 0.13 * Math.cos(i * 0.63 - phase);
+  return Number((rate * wave).toFixed(2));
+ });
+ return {rx_mbps: rx, tx_mbps: tx, rx_history: history(rx, index), tx_history: history(tx, index + 2)};
+}
+function telemetry() {
+ const aggregate = {...series(0, 0), rx_total: 0, tx_total: 0};
+ const tunnels = {};
+ for (const [index, t] of state.tunnels.entries()) {
+  const up = t.state === 'up';
+  const metrics = series(up ? [48.6, 12.8, 3.1][index % 3] : 0, up ? [9.4, 32.5, 1.7][index % 3] : 0, index);
+  const rtt = index % 2 ? 38 : 17;
+  tunnels[t.name] = {...metrics, rate_valid: true, ping_ok: up, rtt_ms: up ? rtt : 0, jitter_ms: up && index ? 0.9 + index : 0, loss_pct: 0,
+   rtt_history: up ? Array.from({length: 60}, (_, i) => rtt + Math.sin(i / 4)) : []};
+  for (const dir of ['rx', 'tx']) {
+   aggregate[dir + '_mbps'] += metrics[dir + '_mbps'];
+   aggregate[dir + '_total'] += t.status[dir + '_bytes'];
+   metrics[dir + '_history'].forEach((v,i) => aggregate[dir + '_history'][i] += v);
+  }
+ }
+ const end = Math.floor(Date.now() / 4000) * 4000;
+ aggregate.sample_times_ms = Array.from({ length: 60 }, (_, i) => end - (59 - i) * 4000);
+ aggregate.rate_valid = true;
+ return {sample_seconds: 4, aggregate: {...aggregate, ...state.trafficFixture}, tunnels};
+}
+const recordedTraffic = () => state.tunnels.reduce((sum, t) =>
+ sum + BigInt(t.status?.rx_bytes || 0) + BigInt(t.status?.tx_bytes || 0), 0n).toString();
+function hostRates() {
+ if (!preview) return { rx_rate: 7864320, tx_rate: 4194304 };
+ const tick = Math.floor(Date.now() / 4000);
+ const sample = (base, phase) => Math.round(base * (1 + .32 * Math.sin(tick * .52 + phase) + .18 * Math.cos(tick * 1.2 - phase)));
+ return { rx_rate: sample(7864320, 0), tx_rate: sample(4194304, 2) };
+}
+const overview = () => ({ csrf_token: 'fixture-csrf', version: displayVersion, panel: config(), methods: [
+ { Name: 'gre', Title: 'Kernel GRE', Family: 'L3-Direct', IPv6Underlay: false },
+ { Name: 'dtls-1.3', Title: 'Encrypted UDP', Family: 'UDP-Crypt', IPv6Underlay: false },
+ { Name: 'tcp', Title: 'TCP', Family: 'Reverse-L4', SupportsFRP: false },
+ { Name: 'wss', Title: 'WSS', Family: 'Reverse-L4', SupportsFRP: false },
+ { Name: 'quic-datagram', Title: 'QUIC DATAGRAM', Family: 'Reverse-L4', SupportsFRP: false },
+ { Name: 'faketcp', Title: 'FakeTCP', Family: 'Stealth', SupportsFRP: false },
+ { Name: 'game-fec', Title: 'Gaming FEC', Family: 'Gaming', Overhead: 65, SupportsFRP: false }
+], system: { hostname: 'edge-01', os: 'Ubuntu 24.04 LTS', ipv4: '198.51.100.10', ipv6: '', uptime_sec: 281520, cores: 8, cpu_pct: 18, mem_total: 8589934592, mem_used: 2147483648, disk_total: 85899345920, disk_used: 12884901888, swap_total: 0, swap_used: 0, ...hostRates(), rx_total: 120259084288, tx_total: 75161927680, load: [0.4, 0.5, 0.3] }, tunnels: state.tunnels, telemetry: telemetry(), total_traffic: { recorded_bytes: recordedTraffic() } });
+const makeTunnel = payload => ({ ...payload, name: 't' + (state.nextID = (state.nextID || 0) + 1), method: payload.method || 'gre', role: payload.role || 'iran', remote_ip: payload.remote_ip || '203.0.113.8', tun_local4: '10.77.1.1', tun_remote4: '10.77.1.2', token: 'fixture-token', setup_link: 'mintunn://fixture', ports: payload.ports || [], state: 'up', status: { service: 'active', link_up: true, rx_bytes: 1048576, tx_bytes: 524288 }, mikrotik: '' });
+const directResult = { method: 'gre', family: 'L3-Direct', mode: 'DIRECT', sent: 10, received: 10, rtt_ms: 4, jitter_ms: 1.2, down_mbps: 200, up_mbps: 180 };
+const reverseResult = { method: 'rev+dtls-1.3', family: 'UDP-Crypt', mode: 'REVERSE', sent: 10, received: 10, rtt_ms: 6, jitter_ms: 2, down_mbps: 120, up_mbps: 110 };
+const incompleteResult = { ...directResult, method: 'fixture-partial', error: 'download throughput failed', download_status: 'failed', upload_status: 'ok', down_mbps: 0, up_mbps: 80 };
+const echoResult = { ...directResult, method: 'fixture-echo', down_mbps: 0, up_mbps: 0 };
+const resultRows = [directResult, reverseResult, incompleteResult, echoResult];
+const sessionName = host => state.legacyCookie ? 'ct_session' : 'ct_session_v2_' + createHash('sha256').update('http|' + host.toLowerCase() + '|' + state.path).digest('hex').slice(0, 24);
+const server = createServer(async (req, res) => {
+ try {
+  const prefix = state.path;
+  const send = (status, data) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
+  if (req.method === 'GET' && req.url === prefix + '/') {
+   res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy': `default-src 'none'; script-src ${hash('script')}; style-src ${hash('style')}; connect-src 'self'; img-src 'self' data:; media-src 'self'; base-uri 'none'` }); res.end(html); return;
+  }
+  if (!req.url.startsWith(prefix + '/api/')) { send(404, {}); return; }
+  let raw = ''; for await (const b of req) raw += b;
+  const body = raw ? JSON.parse(raw) : {};
+  const route = req.url.slice(prefix.length);
+  if (route === '/api/login') {
+   if (body.code !== fixtureCode) { send(401, { error: 'Wrong login code' }); return; }
+   res.setHeader('Set-Cookie', `${sessionName(req.headers.host)}=fixture; Path=${prefix}/; HttpOnly; SameSite=Strict`); send(200, { ok: true }); setTimeout(() => state.releaseOverview?.(), 100); return;
+  }
+  if (route === '/api/overview' && state.holdOverview) {
+   state.holdOverview = false; state.onOverviewHeld();
+   await new Promise(resolve => { state.releaseOverview = resolve; });
+  }
+  const signedIn = !!req.headers.cookie?.split('; ').includes(sessionName(req.headers.host) + '=fixture');
+  if (route === '/api/session') { send(200, { authenticated: signedIn }); return; }
+  if (!signedIn) { send(401, { error: 'unauthorized' }); return; }
+  if (req.method !== 'GET' && req.headers['x-csrf-token'] !== 'fixture-csrf') { send(403, { error: 'invalid CSRF token' }); return; }
+  if (route === '/api/overview') { send(200, overview()); return; }
+  if (route === '/api/hostips') { send(200, {}); return; }
+  if (route === '/api/auto-refresh') {
+   if (req.method === 'POST') state.restartHours = body.hours;
+   send(200, { hours: state.restartHours || 0, now: new Date().toISOString(), next: new Date(Date.now() + 3600000).toISOString() }); return;
+  }
+  if (route === '/api/telegram') {
+   if (req.method === 'POST') state.telegram = body.remove ? {} : {
+    ...body, token: body.token || state.telegram?.token || ''
+   };
+   send(200, state.telegram || {}); return;
+  }
+  if (route === '/api/self-update') {
+   send(req.method === 'GET' ? 200 : 202, req.method === 'GET'
+    ? { done: true, ok: false, stage: 'restart', disk_version: fixtureNextVersion, failed_service: 'fixture.service', log: 'Simulated restart failure' }
+    : { started: true, from: displayVersion }); return;
+  }
+  if (route === '/api/bench') { send(200, { finished: req.method === 'POST', rows: [] }); return; }
+  if (route.startsWith('/api/mtu?') || (route === '/api/mtu/probe' && req.method === 'POST')) { send(200, { l4: false, path_mtu: 1500, source: 'path', tunnel_mtu: 1440, floor: 576 }); return; }
+  if (['/api/optimize', '/api/restart-all', '/api/telegram/test'].includes(route)) { send(200, { ok: true }); return; }
+  if (route === '/api/logout') {
+   res.setHeader('Set-Cookie', sessionName(req.headers.host) + '=; Max-Age=0; Path=' + prefix + '/; HttpOnly; SameSite=Strict');
+   send(200, { ok: true }); return;
+  }
+  if (route === '/api/settings?totp_setup=1') { send(200, { secret: 'FIXTURE', otpauth_uri: 'otpauth://totp/fixture' }); return; }
+  if (route === '/api/backup') { send(200, { format: 'mintunn-backup/1', tunnels: state.tunnels }); return; }
+  if (route === '/api/proxy') {
+   state.proxy ||= { enabled: false, running: false, type: 'socks5', port: 0, bind_scope: 'loopback', username: '', has_password: false };
+   if (req.method === 'POST') {
+    state.proxySaves = (state.proxySaves || 0) + 1;
+    if (body.enabled) {
+     state.proxy = {
+      enabled: true, running: true, type: body.type, port: body.port, bind_scope: body.bind_scope,
+      username: body.username, has_password: !!body.password || (state.proxy.has_password && body.username === state.proxy.username)
+     };
+    } else {
+     state.proxy.enabled = state.proxy.running = false;
+    }
+   }
+   send(200, state.proxy); return;
+  }
+  if (route === '/api/version' && req.method === 'GET') {
+   if (preview) { send(200, { current: displayVersion, update_available: false }); return; }
+   send(200, { current: displayVersion, latest: fixtureNextVersion, update_available: true, url: 'https://github.com/Aminsadr854/minTunn/releases/tag/' + fixtureNextVersion, checked_at: new Date().toISOString() }); return;
+  }
+  if (route === '/api/tunnels') {
+   state.createCalls++; state.lastCreate = body;
+   const tunnel = makeTunnel(body); state.tunnels.push(tunnel);
+   if (body.stream_tls && state.awaitPeer) {
+    Object.assign(tunnel, { pending_peer_identity: true, state: 'inactive' });
+    send(200, { ...tunnel, ok: false, error: 'import the listener setup link' }); return;
+   }
+   send(200, { ...tunnel, ok: !state.failStart, error: state.failStart ? 'Saved, but starting failed' : undefined }); return;
+  }
+  if (route === '/api/import' && req.method === 'POST') {
+   assert.equal(body.link, 'mintunn://listener-return');
+   const tunnel = state.tunnels[0];
+   Object.assign(tunnel, { pending_peer_identity: false, state: 'up', stream_pin: 'a'.repeat(64) });
+   send(200, { ...tunnel, ok: true }); return;
+  }
+  const tunnelPath = route.match(/^\/api\/tunnels\/[^/?]+/)?.[0];
+  const tunnel = tunnelPath && state.tunnels.find(t => tunnelPath === '/api/tunnels/' + t.name);
+  if (tunnelPath && !tunnel) { send(404, {error: 'Tunnel not found'}); return; }
+  if (route === tunnelPath && req.method === 'DELETE') {
+   state.tunnels = state.tunnels.filter(t => t !== tunnel); send(200, { ok: true }); return;
+  }
+  if (route === tunnelPath + '/peer') {
+   tunnel.remote_ip = body.remote_ip; send(200, { ok: true, remote_ip: body.remote_ip }); return;
+  }
+  if (route === tunnelPath + '/quota/add' || route === tunnelPath + '/quota/reset') {
+   const t = tunnel;
+   if (body.extra_gb) t.quota_gb = t.quota.quota_gb += body.extra_gb;
+   else t.quota.used_bytes = 0;
+   send(200, { ok: true }); return;
+  }
+  if (route === tunnelPath && req.method === 'PUT') {
+   state.updateCalls++; state.lastUpdate = body;
+   Object.assign(tunnel, body, { name: tunnel.name });
+   send(200, { ...tunnel, ok: true }); return;
+  }
+  if (route === tunnelPath + '/restart') { state.restartCalls++; tunnel.status.uptime_sec = 0; send(200, { ok: true }); return; }
+  if (route === tunnelPath + '/stop' && req.method === 'POST') { state.stopCalls++; tunnel.state = 'inactive'; tunnel.status.service = 'inactive'; tunnel.status.link_up = false; delete tunnel.status.uptime_sec; send(200, { ok: true }); return; }
+  if (route === tunnelPath + '/start' && req.method === 'POST') { state.startCalls++; tunnel.state = 'up'; tunnel.status = { ...tunnel.status, service: 'active', link_up: true, uptime_sec: 0 }; send(200, { ok: true }); return; }
+  if (route.startsWith(tunnelPath + '/logs?lines=') && req.method === 'GET') {
+   send(200, { name: tunnel.name, unit: 'mintunn@' + tunnel.name + '.service', since: 'Sun 2026-11-01 20:00:00 UTC', lines: ['2026-11-01T20:00:01+0000 edge mintunn[1]: tunnel t1 up', '2026-11-01T20:00:02+0000 edge mintunn-engine[2]: error: write device: input/output error'] }); return;
+  }
+  if (route === '/api/health' && req.method === 'GET') {
+   send(200, { counts: { ok: 1, fail: 1 }, checks: [{ group: 'System', name: 'systemd', detail: 'available', level: 'ok' }, { group: 'Tunnel: t1', name: 'State', detail: 'failed', fix: 'Start, then Live Log if it stops', level: 'fail' }] }); return;
+  }
+  if (route === '/api/backup/restore' && req.method === 'POST') {
+   state.restoreCalls++; state.lastRestore = body;
+   send(200, { ok: true, created: body.tunnels.map(t => t.name), skipped: [], failed: [] }); return;
+  }
+  if (route === '/api/linktest/server/start' && req.method === 'POST') {
+   state.listener = true;
+   send(200, { active: true, link: 'mintunn-test://fixture-link', host: '127.0.0.1', udp_port: 7712, tcp_port: 7711, raw_open: [4, 41, 47, 50, 97, 115], expires_at: new Date(Date.now() + 900000).toISOString(), rows: [] }); return;
+  }
+  if (route === '/api/linktest/server' && req.method === 'GET') {
+   send(200, state.listener ? { active: true, link: 'mintunn-test://fixture-link', host: '127.0.0.1', udp_port: 7712, tcp_port: 7711, raw_open: [4, 41, 47, 50, 97, 115], expires_at: new Date(Date.now() + 900000).toISOString(), rows: resultRows, report_text: 'FIXTURE VERDICT\\nDIRECT gre 200 Mbps' } : { active: false }); return;
+  }
+  if (route === '/api/linktest/server/stop' && req.method === 'POST') { state.listener = false; send(200, { ok: true }); return; }
+  if (route === '/api/linktest/jobs' && req.method === 'POST') { state.jobStarted = true; send(202, { test_id: 'fixture-job', status: 'running' }); return; }
+  if (['/api/linktest/jobs/fixture-job', '/api/linktest/jobs/fixture-job/stream'].includes(route) && req.method === 'GET') {
+   const result = {
+    test_id: 'fixture-job', peer: '203.0.113.8', status: 'done', rows: resultRows, text: 'DIRECT gre 200 Mbps\\nREVERSE rev+dtls-1.3 120 Mbps',
+    best: directResult, best_settings: { method: 'gre', mode: 'DIRECT', path_mtu: 1500, tunnel_mtu: 1440, rtt_ms: 4, down_mbps: 200, up_mbps: 180 },
+    deployments: { direct: { test_id: 'fixture-direct', best: directResult }, reverse: { test_id: 'fixture-reverse', best: reverseResult } }, error: ''
+   };
+   if (route.endsWith('/stream')) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+    res.end('event: telemetry\ndata: ' + JSON.stringify(result) + '\n\n');
+   } else send(200, result);
+   return;
+  }
+  if (route === '/api/linktest') {
+   send(200, { text: 'REVERSE frp+gre 8.0 ms 0% loss', deployment_available: true, test_id: 'fixture-measurement', best: { method: 'frp+gre', mode: 'REVERSE', rtt_ms: 8, down_mbps: 150, up_mbps: 120 } }); return;
+  }
+  if (route === '/api/deploy-best') {
+   assert.ok(['fixture-direct', 'fixture-reverse'].includes(body.test_id)); state.deployCalls++;
+   const tunnel = makeTunnel({ method: body.test_id === 'fixture-reverse' ? 'dtls-1.3' : 'gre', reverse: body.test_id === 'fixture-reverse' }); state.tunnels.push(tunnel); send(200, { ...tunnel, ok: true }); return;
+  }
+  if (route === '/api/settings' && req.method === 'GET') { send(200, config()); return; }
+  if (route === '/api/settings') {
+   assert.equal(body.tls_mode, 'http'); state.path = body.base_path;
+   if (state.afterSettingsMove) await state.afterSettingsMove();
+   send(200, { ok: true, config: config(), url: `http://${req.headers.host}${state.path}/` }); return;
+  }
+  send(404, {});
+ } catch (err) { res.writeHead(500); res.end(JSON.stringify({ error: err.message })); }
+});
+const portOption = preview ? process.env.MINTUNN_PREVIEW_PORT : undefined;
+if (portOption !== undefined && (!/^\d{1,5}$/.test(portOption) || Number(portOption) < 1 || Number(portOption) > 65535)) {
+ throw new Error('MINTUNN_PREVIEW_PORT must be an integer from 1 to 65535');
+}
+await new Promise(resolve => server.listen(Number(portOption || 0), '127.0.0.1', resolve));
+const port = server.address().port;
+if (preview) {
+ const gib = 1024 ** 3;
+ const samples = [
+  {role: 'iran', method: 'gre', family: 'L3-Direct', remote_ip: '203.0.113.8', state: 'up', ports: ['80', '443', '8443=443', '8080', '9000', '9443'], rx: 124.8, tx: 36.2},
+  {role: 'kharej', method: 'tcp', family: 'Reverse-L4', remote_ip: '198.51.100.24', state: 'up', ports: ['3000', '5432', '8081=80'], rx: 18.4, tx: 52.7},
+  {role: 'iran', method: 'wss', family: 'Reverse-L4', remote_ip: '203.0.113.32', state: 'awaiting peer', ports: ['443', '8443=443'], rx: 0.3, tx: 0.1}
+ ];
+ for (const [index, {rx, tx, state: status, ...config}] of samples.entries()) {
+  const t = makeTunnel(config);
+  t.state = status;
+  t.tun_local4 = '10.77.' + (index + 1) + '.1';
+  t.tun_remote4 = '10.77.' + (index + 1) + '.2';
+  t.status = {service: 'active', link_up: status === 'up', rx_bytes: Math.round(rx * gib), tx_bytes: Math.round(tx * gib)};
+  if (index < 2) t.status.uptime_sec = [93241, 5945][index];
+  state.tunnels.push(t);
+ }
+ console.log('Local fixture: http://127.0.0.1:' + port + state.path + '/');
+ console.log('Login code: ' + fixtureCode);
+ await new Promise(resolve => {
+  process.once('SIGINT', resolve);
+  process.once('SIGTERM', resolve);
+ });
+ server.closeAllConnections();
+ await new Promise(resolve => server.close(resolve));
+ process.exit(0);
+}
+const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
+await mkdir('test-results', { recursive: true });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined, args: ['--host-resolver-rules=MAP panel.test 127.0.0.1', '--no-proxy-server'] });
+async function login(page, race = false) {
+ await page.goto(`http://panel.test:${port}${state.path}/`);
+ await page.getByLabel('Login code', { exact: true }).fill(fixtureCode);
+ if (race) {
+  const held = new Promise(resolve => { state.onOverviewHeld = resolve; });
+  state.holdOverview = true;
+  await page.evaluate(() => { void refresh({ force: true, bootstrap: true }); });
+  await Promise.race([held, new Promise((_, reject) => setTimeout(() => reject(new Error('overview was not held')), 5000))]);
+ }
+ await page.getByRole('button', { name: 'Log in', exact: true }).click();
+ await page.getByRole('tab', { name: 'Tunnels', exact: true }).waitFor();
+}
+const errors = [];
+const consoleErrors = [];
+const expectedHTTP = new Map();
+function watchPage(page) {
+ page.setDefaultTimeout(45000);
+ const expectedResourceErrors = new Set();
+ page.on('crash', () => errors.push('Browser page crashed: ' + new URL(page.url()).pathname));
+ page.on('pageerror', error => errors.push(error.message));
+ page.on('response', response => {
+  if (response.status() < 400) return;
+  const path = new URL(response.url()).pathname.replace(state.path, '');
+  const method = response.request().method();
+  const status = response.status();
+  const expectedAuth = status === 401 && ((method === 'POST' && path === '/api/login') || (method === 'GET' && ['/api/overview', '/api/hostips'].includes(path)));
+  const injectedProxyError = status === 503 && method === 'POST' && path === '/api/proxy';
+  const description = `${status} ${method} ${path}`;
+  if (expectedAuth || injectedProxyError) {
+   expectedResourceErrors.add(response.url());
+   expectedHTTP.set(description, (expectedHTTP.get(description) || 0) + 1);
+  } else errors.push(description);
+ });
+ page.on('console', message => {
+  if (message.type() !== 'error') return;
+  if (message.text().startsWith('Failed to load resource:') && expectedResourceErrors.has(message.location().url)) return;
+  consoleErrors.push(message.text() + ' ' + message.location().url);
+ });
+ return page;
+}
+async function exerciseTunnelTelemetry() {
+ reset();
+ for (let index = 0; index < 4; index++) state.tunnels.push(makeTunnel({ family: 'L3-Direct' }));
+ const [first, second, third, waiting] = state.tunnels;
+ first.status.uptime_sec = 0;
+ second.status.uptime_sec = 3661;
+ third.state = 'inactive';
+ third.quota = { active: true, stopped: true, quota_gb: 25 };
+ waiting.state = 'awaiting peer';
+ const observed = { rate_valid: true, rx_mbps: 0, tx_mbps: 22, ping_ok: true, rtt_ms: 10, jitter_ms: 0, loss_pct: 0 };
+ let payload = { ...overview(), telemetry: {
+  ...telemetry(), tunnels: {
+   [first.name]: observed,
+   [second.name]: { ...observed, rtt_ms: 30, jitter_ms: 2 },
+   [third.name]: { ...observed, ping_ok: false, rtt_ms: 100, jitter_ms: 100 },
+   [waiting.name]: { ...observed, rtt_ms: 200, jitter_ms: 200 },
+  },
+ } };
+ const page = watchPage(await browser.newPage({ locale: 'en-US', viewport: { width: 1440, height: 900 } }));
+ try {
+  await page.route('**/api/overview', route => route.fulfill({ json: payload }));
+  await login(page);
+  const overviewView = page.locator('#view-overview');
+  const alerts = overviewView.locator('#ov-alerts');
+  await alerts.getByText('1 tunnel stopped by traffic quota', {exact:true}).waitFor();
+  assert.equal(await alerts.evaluate(el => el === el.parentElement.lastElementChild), true);
+  assert.doesNotMatch(await overviewView.innerText(), /awaiting peer/i);
+  await page.locator('#nav-tunnels').click();
+  const card = page.getByRole('article', { name: first.name, exact: true });
+  assert.deepEqual(await card.locator('.tunnel-health dd').allTextContents(), ['10 ms', '0 ms', '0s']);
+  assert.deepEqual(await card.locator('.rates b').allTextContents(), ['0', '22']);
+  assert.equal(await page.getByRole('article', { name: waiting.name, exact: true }).locator('.state').textContent(), 'Awaiting peer');
+  assert.deepEqual(await page.getByRole('article', { name: second.name, exact: true }).locator('.tunnel-health dd').allTextContents(), ['30 ms', '2 ms', '1h 1m 1s']);
+  assert.deepEqual(await page.getByRole('article', { name: third.name, exact: true }).locator('.tunnel-health dd').allTextContents(), ['—', '—', '—']);
+
+  const absent = { ...observed, rate_valid: false, loss_pct: 66.7 };
+  payload = { ...payload, telemetry: {
+   ...telemetry(), tunnels: { [first.name]: absent },
+  } };
+  await page.goto(`http://panel.test:${port}${state.path}/#/`);
+  await page.reload();
+  await page.locator('#app:not([aria-busy])').waitFor();
+  await page.locator('#nav-tunnels').click();
+  assert.deepEqual(await card.locator('.rates b').allTextContents(), ['—', '—']);
+  assert.deepEqual(await card.locator('.tunnel-health dd').allTextContents(), ['10 ms', '—', '0s']);
+ } finally { await page.close(); }
+}
+
+async function exerciseRecordedTraffic() {
+ reset();
+ const tests = [
+  [{ recorded_bytes:'303009942733', rx_bytes:930, tx_bytes:30, archived_rx_bytes:33 }, '282.2 GiB', /^303,009,942,733 B/],
+  [{ recorded_bytes:'9007199254740993' }, null, /^9,007,199,254,740,993 B/],
+  [{ recorded_bytes:'0', rx_bytes:930, tx_bytes:30 }, '0 B', /^0 B/],
+  [{ recorded_bytes:'2048', partial:true }, '≥ 2 KiB', /2,048 B.*Some counters are unavailable/],
+  [{ recorded_bytes:null, rx_bytes:930, tx_bytes:30 }, '—'],
+  [{ rx_bytes:930, tx_bytes:30, archived_rx_bytes:33 }, '960 B', /^960 B/],
+  [{ rx_bytes:930 }, '—'],
+  [undefined, '—'],
+ ];
+ let total = tests[0][0];
+ const page = watchPage(await browser.newPage({ locale:'en-US' }));
+ try {
+  await page.route('**/api/overview', route => {
+   const payload = overview();
+   Object.assign(payload.telemetry.aggregate, {rx_total:7000, tx_total:8000});
+   return route.fulfill({json:{...payload, total_traffic:total}});
+  });
+  await login(page);
+  const consumed = page.locator('#traffic-consumed');
+  assert.equal(await page.locator('#traffic-consumed-label').textContent(), 'Total transferred across all tunnels');
+  for (const [payload, expected, exact] of tests) {
+   total = payload;
+   await page.evaluate(() => refresh({force:true}));
+   const text = (await consumed.textContent()).replace(/\s+/g, ' ').trim();
+   if (expected !== null) assert.equal(text, expected);
+   if (exact) assert.match(await consumed.getAttribute('title'), exact);
+  }
+ } finally { await page.close(); }
+}
+
+async function exerciseLoadingFeedback() {
+ reset();
+ state.tunnels.push(makeTunnel({ role: 'iran' }));
+ const page = watchPage(await browser.newPage({ locale: 'fa-IR', viewport: { width: 390, height: 844 } }));
+ const origin = `http://panel.test:${port}${state.path}`;
+ const hold = async (pattern, wait = 10000) => {
+  let received;
+  const request = new Promise((resolve, reject) => {
+   const timeout = setTimeout(() => reject(new Error(`No request for ${pattern}`)), wait);
+   received = intercepted => { clearTimeout(timeout); resolve(intercepted); };
+  });
+  request.catch(() => {});
+  await page.route(pattern, received, { times: 1 });
+  return { request };
+ };
+ const busy = id => page.locator(`${id}[aria-busy="true"]`);
+ try {
+  await page.goto(origin + '/#/tunnels');
+  await page.locator('#login-code').fill(fixtureCode);
+  const initial = await hold('**/api/overview');
+  await page.getByRole('button', { name: 'Log in', exact: true }).click();
+  const overview = await initial.request;
+  await busy('#app').waitFor();
+  assert.equal(await page.locator('#app').evaluate(app => app.inert), true);
+  const skeleton = page.locator('#tunnels .tunnel-skeleton').first();
+  await skeleton.waitFor();
+  const positionInView = node => node.getBoundingClientRect().top - node.closest('.view').getBoundingClientRect().top;
+  const initialPosition = await skeleton.evaluate(positionInView);
+  await overview.continue();
+  const card = page.locator('#tunnels article.tun').first();
+  await card.waitFor();
+  await busy('#app').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#app').evaluate(app => app.inert), false);
+  assert.ok(Math.abs(await card.evaluate(positionInView) - initialPosition) <= 2);
+  assert.equal(await page.locator('#tunnels .tunnel-skeleton').count(), 0);
+
+  const search = page.locator('#t-search');
+  await page.locator('#t-extra-filter').selectOption('kharej');
+  await search.fill('missing');
+  const empty = page.locator('#tunnels .empty');
+  assert.equal(await empty.getAttribute('dir'), 'rtl');
+  const clear = empty.getByRole('button', { name: 'پاک کردن فیلترها' });
+  await clear.focus();
+  await page.keyboard.press('Enter');
+  await card.waitFor();
+  assert.equal(await search.inputValue(), '');
+  assert.equal(await search.evaluate(el => document.activeElement === el), true);
+  assert.equal(await page.locator('#t-segments [data-filter="all"]').getAttribute('aria-pressed'), 'true');
+
+  const proxyGet = await hold('**/api/proxy');
+  await page.locator('#nav-manage').click();
+  const proxy = await proxyGet.request;
+  await busy('#px-summary').waitFor();
+  await proxy.continue();
+  await busy('#px-summary').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#px-state').textContent(), 'Off');
+  await page.locator('#nav-tunnels').click();
+
+  const firstRestart = await hold('**/api/restart-all');
+  await page.locator('#btn-restart-all').click();
+  await page.locator('#c-ok').click();
+  const restart = await firstRestart.request;
+  await busy('#btn-restart-all').waitFor();
+  assert.equal(await page.locator('#btn-restart-all-2').isDisabled(), true);
+  await restart.fulfill({ json: { ok: false, error: 'Fixture restart refused' } });
+  await page.locator('#toast').filter({ hasText: 'Fixture restart refused' }).waitFor();
+  await busy('#btn-restart-all').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#btn-restart-all-2').isEnabled(), true);
+
+  const retriedRestart = await hold('**/api/restart-all');
+  const background = await hold('**/api/overview');
+  await page.locator('#btn-restart-all').click();
+  await page.locator('#c-ok').click();
+  const retry = await retriedRestart.request;
+  await retry.continue();
+  const refresh = await background.request;
+  assert.equal(await card.isVisible(), true);
+  assert.equal(await busy('#app').count(), 0);
+  assert.equal(await page.locator('#tunnels .tunnel-skeleton').count(), 0);
+  await refresh.continue();
+  await busy('#btn-restart-all').waitFor({ state: 'hidden' });
+
+  const stopping = await hold('**/api/tunnels/t1/stop');
+  await card.getByRole('button', { name: 'Stop', exact: true }).click();
+  await page.locator('#c-ok').click();
+  const stop = await stopping.request;
+  await card.locator('button[aria-busy="true"]').waitFor();
+  await stop.continue();
+  await card.getByRole('button', { name: 'Start', exact: true }).waitFor();
+
+  const listenerGet = await hold('**/api/linktest/server');
+  await page.locator('#nav-test').click();
+  const listener = await listenerGet.request;
+  await busy('#t-iran-panel').waitFor();
+  assert.equal(await page.locator('#t-iran-panel .test-actions').evaluate(actions => actions.inert), true);
+  await listener.continue();
+  await busy('#t-iran-panel').waitFor({ state: 'hidden' });
+  await page.locator('#t-mode-kharej').click();
+  await page.locator('#t-link').fill('mintunn-test://fixture-link');
+  const firstJob = await hold('**/api/linktest/jobs');
+  await page.locator('#t-btn').click();
+  const rejectedJob = await firstJob.request;
+  await busy('#t-btn').waitFor();
+  await rejectedJob.fulfill({ json: { error: 'Fixture job refused' } });
+  await page.locator('#test-error').filter({ hasText: 'Fixture job refused' }).waitFor();
+  assert.equal(await page.locator('#t-btn').isEnabled(), true);
+  const jobStream = await hold('**/api/linktest/jobs/fixture-job/stream');
+  await page.locator('#t-btn').click();
+  const stream = await jobStream.request;
+  await busy('#t-btn').waitFor();
+  assert.equal(await page.locator('#t-btn').isDisabled(), true);
+  await stream.continue();
+  await busy('#t-btn').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#t-btn').isEnabled(), true);
+ } finally { await page.close(); }
+}
+
+async function exercisePalette(page, fa) {
+ const palette = page.locator('#cmd-palette');
+ const search = palette.getByRole('combobox');
+ const options = palette.getByRole('option');
+ const opener = page.locator('#cmd-open');
+ assert.ok(await opener.locator('svg use').evaluate(e => e.getBBox().width > 0));
+ await opener.focus();
+ await page.keyboard.press('Control+k');
+ await search.waitFor();
+ assert.equal(await search.getAttribute('id'), 'cmd-search');
+ assert.equal(await search.evaluate(el => el === document.activeElement), true);
+ assert.equal(await search.evaluate(el => getComputedStyle(el).direction), fa ? 'rtl' : 'ltr');
+ const active = () => search.getAttribute('aria-activedescendant');
+ const first = await active();
+ assert.ok(first);
+ await page.keyboard.press('ArrowDown');
+ assert.notEqual(await active(), first);
+ await page.keyboard.press('ArrowUp');
+ assert.equal(await active(), first);
+ await search.fill('no-matching-command-162');
+ assert.equal(await options.count(), 0);
+ await page.keyboard.press('Enter');
+ assert.equal(await palette.isVisible(), true);
+ await page.keyboard.press('Escape');
+ await page.waitForFunction(() => document.activeElement.id === 'cmd-open');
+
+ const actions = [
+  ['پروکسی داخلی','Built-in Proxy','#dlg-proxy'],
+  ['بررسی سلامت','Health Check','#dlg-health'],
+  ['تنظیمات پنل','Panel Settings','#dlg-settings'],
+  ['پشتیبان‌گیری و بازیابی','Backup & Restore','#view-manage']
+ ];
+ for (const [persian, english, panel] of actions) {
+  await opener.click();
+  // Search in the opposite language to the current interface.
+  await search.fill(fa ? english : persian);
+  await options.filter({hasText:fa ? persian : english}).waitFor();
+  await page.keyboard.press('Enter');
+  await palette.waitFor({state:'hidden'});
+  await page.locator(panel).waitFor();
+  if (panel.startsWith('#dlg-')) {
+   await page.keyboard.press('Control+k');
+   await search.waitFor();
+   await page.keyboard.press('Escape');
+   await palette.waitFor({state:'hidden'});
+   assert.equal(await page.locator(panel).isVisible(), true);
+   await page.keyboard.press('Escape');
+   await page.locator(panel).waitFor({state:'hidden'});
+  }
+ }
+ // Start from a known appearance, then exercise both directions on each viewport.
+ await page.locator('#theme-btn').click();
+ await page.locator('[data-mode="light"]').click();
+ await page.keyboard.press('Escape');
+ for (const mode of ['dark','light']) {
+  await opener.click();
+  await search.fill('Toggle Light/Dark Theme');
+  await options.first().waitFor();
+  await page.keyboard.press('Enter');
+  await palette.waitFor({state:'hidden'});
+  assert.equal(await page.locator('html').getAttribute('data-theme'), mode);
+  await opener.click();
+  assert.equal(await palette.evaluate(el => {
+   const rect = el.getBoundingClientRect();
+   return rect.left >= -1 && rect.right <= innerWidth + 1 && rect.top >= -1 && rect.bottom <= innerHeight + 1 && el.scrollWidth <= el.clientWidth + 1;
+  }), true, 'Command palette fits viewport in ' + mode + ' mode');
+  await page.keyboard.press('Escape');
+ }
+ await page.locator('#nav-tunnels').click();
+ await page.locator('[data-filter="down"]').click();
+ await page.locator('#t-search').fill('edge-stopped');
+ await page.locator('#nav-overview').click();
+ await page.keyboard.press('Meta+k');
+ await search.fill('edge-gre');
+ await options.filter({hasText:'edge-gre'}).click();
+ await page.locator('article.tun:focus').waitFor();
+ assert.equal(await page.evaluate(() => location.hash), '#/tunnels');
+ assert.equal(await page.locator('article.tun:focus h3').textContent(), 'edge-gre');
+ assert.equal(await page.locator('#t-search').inputValue(), '');
+ assert.equal(await page.locator('[data-filter="all"]').getAttribute('aria-pressed'), 'true');
+}
+
+async function copyAndRead(page, control, value, label) {
+ // Clear before each click to ensure even a repeated copy performed a new write.
+ await page.evaluate(() => navigator.clipboard.writeText(''));
+ await control.click();
+ await page.waitForFunction(expected => navigator.clipboard.readText().then(text => text === expected), value);
+ await page.waitForFunction(expected => document.querySelector('#toast').textContent === expected, label);
+}
+
+async function exerciseTunnelControls(locale, viewport) {
+ reset();
+ const fa = locale === 'fa-IR';
+ const rules = ['80', '443', '8443=443', '9090=81'];
+ for (const [name, settings] of [
+  ['edge-gre', {method: 'gre', family: 'L3-Direct', ports: rules}],
+  ['edge-wss', {method: 'wss', family: 'Reverse-L4', stream_tls: true}],
+  ['edge-stopped', {method: 'gre', family: 'L3-Direct', state: 'inactive'}],
+  ['edge-waiting', {method: 'gre', family: 'L3-Direct', state: 'awaiting peer'}]
+ ]) state.tunnels.push({...makeTunnel(settings), ...settings, name});
+ const origin = 'http://127.0.0.1:' + port;
+ const context = await browser.newContext({locale, viewport, reducedMotion: 'reduce'});
+ try {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], {origin});
+  const page = watchPage(await context.newPage());
+  // Exercise a missing direction and a single zero measurement.
+  await page.route('**/api/overview', async route => {
+   const response = await route.fetch();
+   if (!response.ok()) return route.fulfill({response});
+   const data = await response.json();
+   const waiting = data.telemetry.tunnels['edge-waiting'];
+   delete waiting.rx_history;
+   waiting.tx_history = [0];
+   await route.fulfill({response, json: data});
+  });
+  await page.goto(origin + state.path + '/');
+  await page.locator('#login-code').fill(fixtureCode);
+  await page.locator('#login-form [type=submit]').click();
+  await page.locator('#nav-tunnels').click();
+  const cards = page.locator('#tunnels article.tun');
+  const card = name => cards.filter({has: page.getByRole('heading', {name, exact:true})});
+  const first = card('edge-gre');
+  const names = fa ? ['همه', 'متصل', 'آفلاین', 'رمزگذاری‌شده'] : ['All', 'Connected', 'Offline', 'Encrypted'];
+  const keys = ['all', 'up', 'down', 'encrypted'];
+  const expected = [['edge-gre', 'edge-wss', 'edge-stopped', 'edge-waiting'], ['edge-gre', 'edge-wss'], ['edge-stopped'], ['edge-wss']];
+  for (const [i,key] of keys.entries()) {
+   const filter = page.locator('[data-filter="' + key + '"]');
+   assert.equal(await filter.textContent(), names[i]);
+   await filter.click();
+   assert.equal(await filter.getAttribute('aria-pressed'), 'true');
+   assert.deepEqual((await cards.locator('h3').allTextContents()).sort(), [...expected[i]].sort());
+  }
+  const extra = page.locator('#t-extra-filter');
+  await extra.selectOption('quota');
+  assert.equal(await cards.count(), 0);
+  await page.locator('[data-filter="all"]').click();
+  assert.equal(await extra.inputValue(), '');
+  assert.equal(await page.locator('#t-toolbar').evaluate(el => getComputedStyle(el).direction), fa ? 'rtl' : 'ltr');
+  const comparison = first.locator('svg.tunnel-traffic-chart');
+  assert.equal(await comparison.isVisible(), true);
+  assert.ok(await comparison.getAttribute('aria-label'));
+  const curves = await comparison.locator('path').evaluateAll(paths => paths.map(p => p.getAttribute('d')));
+  assert.equal(curves.length, 2);
+  for (const curve of curves) assert.match(curve, /^M.+C/);
+  assert.notEqual(curves[0], curves[1]);
+  assert.match(await first.locator('figcaption').textContent(), /Mb\/s/);
+  const sparse = card('edge-waiting').locator('svg.tunnel-traffic-chart');
+  assert.equal(await sparse.locator('path.download').getAttribute('d'), '');
+  assert.match(await sparse.locator('path.upload').getAttribute('d'), /^M[^C]+$/);
+  const search = page.locator('#t-search');
+  await search.fill(fa ? 'gre ۸۴۴۳' : 'gre 8443');
+  assert.deepEqual(await cards.locator('h3').allTextContents(), ['edge-gre']);
+  await search.fill('edge-stopped');
+  assert.equal(await cards.count(), 1);
+  await search.fill('no-such-endpoint');
+  assert.equal(await cards.count(), 0);
+  await search.fill('');
+  const single = first.getByRole('button', {name: (fa ? 'کپی قانون پورت ' : 'Copy port rule ') + '8443=443', exact:true});
+  const copied = fa ? 'کپی شد ✓' : 'Copied ✓';
+  await copyAndRead(page, single, '8443=443', copied);
+  await copyAndRead(page, first.locator('button.copy-value').filter({hasText:'203.0.113.8'}), '203.0.113.8', copied);
+  const more = first.locator('.port-more');
+  await more.focus();
+  await page.keyboard.press('Space');
+  const dialog = page.locator('#dlg-ports');
+  await dialog.waitFor();
+  await page.locator('#ports-search').fill('9090');
+  assert.equal(await dialog.locator('.port-card').count(), 1);
+  await copyAndRead(page, dialog.getByRole('button', {name:(fa ? 'کپی قانون پورت ' : 'Copy port rule ') + '9090=81', exact:true}), '9090=81', copied);
+  await copyAndRead(page, page.locator('#ports-copy-all'), rules.join(', '), copied);
+  await page.keyboard.press('Escape');
+  await first.locator('.port-more:focus').waitFor();
+  await page.goto(origin + state.path + '/#/t/edge-gre/link');
+  await page.locator('#dlg-link').waitFor();
+  for (const id of ['d-copy','d-link']) await copyAndRead(page, page.locator('#' + id), 'mintunn://fixture', copied);
+  await page.keyboard.press('Escape');
+  await page.locator('#dlg-link').waitFor({state:'hidden'});
+  await page.locator('#nav-tunnels').click();
+  await exercisePalette(page, fa);
+ } finally { await context.close(); }
+}
+
+async function exerciseOverviewTraffic() {
+ reset();
+ const start = Date.UTC(2026, 0, 10, 12, 5);
+ const relativeTimes = [0, 4000, 8000, 20000, 24000];
+ state.trafficFixture = {
+  sample_times_ms: relativeTimes.map(offset => start + offset),
+  rx_history: [0, 4, 9.125, 2, 10],
+  tx_history: [2, 3, null, 4.25, 5.5]
+ };
+ const context = await browser.newContext({ viewport: {width: 1100, height: 820}, locale: 'en-US' });
+ const page = watchPage(await context.newPage());
+ try {
+  await page.clock.setFixedTime(new Date(start + 24000));
+  await login(page);
+  const plot = page.getByRole('slider', { name: 'Inspect tunnel traffic history' });
+  await plot.waitFor();
+  const windowLabel = page.locator('#traffic-window');
+  assert.equal(await windowLabel.textContent(), 'Live · 4m window');
+  const resources = page.getByRole('region', { name: 'System resources' });
+  assert.deepEqual(await resources.locator('.m-head span').allTextContents(),
+   ['Processor', 'Memory', 'Disk', 'Swap', 'Server download', 'Server upload']);
+  for (const [name, rate] of [['Server download', '62.9'], ['Server upload', '33.6']]) {
+   const meter = resources.locator('.meter').filter({ hasText: name });
+   assert.equal(await meter.locator('b').textContent(), rate);
+   assert.equal(await meter.locator('small').textContent(), 'Mb/s');
+   assert.ok(await meter.locator('.bars i').last().evaluate(bar => bar.getBoundingClientRect().height > 0));
+  }
+  assert.equal(await plot.getAttribute('aria-valuemax'), '4');
+  assert.equal(await page.locator('#traffic-unit').textContent(), 'Mb/s');
+  const rx = await page.locator('#master-rx-line').getAttribute('d');
+  const tx = await page.locator('#master-tx-line').getAttribute('d');
+  assert.equal((rx.match(/M/g) || []).length, 2, 'a missing sampling interval splits the curve');
+  assert.match(rx, / C/, 'measured points are joined with cubic segments');
+  assert.equal((tx.match(/M/g) || []).length, 2);
+  await plot.focus();
+  await page.keyboard.press('Home');
+  assert.equal(await page.locator('#traffic-rx-value').textContent(), '0 Mb/s');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.locator('#traffic-time').getAttribute('datetime'), new Date(start + 4000).toISOString());
+  assert.equal(await page.locator('#traffic-rx-value').textContent(), '4 Mb/s');
+  assert.equal(await page.locator('#traffic-tx-value').textContent(), '3 Mb/s');
+  const ringDistances = () => page.evaluate(() => ['rx', 'tx'].map(dir => {
+   const path = document.getElementById('master-' + dir + '-line');
+   const marker = document.getElementById('traffic-' + dir + '-marker');
+   const box = marker.getBoundingClientRect();
+   const center = new DOMPoint(box.x + box.width / 2, box.y + box.height / 2)
+    .matrixTransform(path.getScreenCTM().inverse());
+   const nearest = x => {
+    let lo = 0, hi = path.getTotalLength();
+    for (let i = 0; i < 24; i++) {
+     const middle = (lo + hi) / 2;
+     if (path.getPointAtLength(middle).x < x) lo = middle; else hi = middle;
+    }
+    return [path.getPointAtLength(lo), path.getPointAtLength(hi)];
+   };
+   // Subpaths jump at gaps. Test both sides of the exact screen coordinate
+   // so viewport pixel rounding cannot select the far side of that jump.
+   return Math.min(...[center.x - 0.05, center.x, center.x + 0.05]
+    .flatMap(nearest).map(point => Math.hypot(point.x - center.x, point.y - center.y)));
+  }));
+  const assertRingsOnCurves = async () => {
+   const distances = await ringDistances();
+   assert.ok(distances.every(distance => distance < 0.15),
+    `both rings must lie on their measured path (SVG units: ${distances.join(', ')})`);
+  };
+  await assertRingsOnCurves();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.locator('#traffic-rx-value').textContent(), '9.125 Mb/s');
+  assert.equal(await page.locator('#traffic-tx-value').textContent(), '—');
+  assert.equal(await page.locator('#traffic-tx-marker').isHidden(), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#traffic-tooltip').isHidden(), true);
+  await plot.blur();
+  const bounds = await page.locator('#traffic-frame').boundingBox();
+  await page.mouse.move(bounds.x + bounds.width * .96, bounds.y + bounds.height * .5);
+  assert.equal(await page.locator('#traffic-time').getAttribute('datetime'), new Date(start + 24000).toISOString());
+  assert.equal(await page.locator('#traffic-cursor').isVisible(), true);
+  await assertRingsOnCurves();
+  await page.mouse.move(8, 8);
+  assert.equal(await page.locator('#traffic-tooltip').isHidden(), true);
+
+  const pushSample = async () => {
+   const fixture = state.trafficFixture;
+   fixture.sample_times_ms.push(fixture.sample_times_ms.at(-1) + 4000);
+   fixture.rx_history.push(7.25);
+   fixture.tx_history.push(5);
+   await page.evaluate(() => refresh({ force: true }));
+  };
+  await pushSample();
+  const layer = page.locator('#traffic-layer');
+  const properties = await layer.evaluate(el => el.getAnimations().flatMap(animation =>
+   animation.effect.getKeyframes().map(frame =>
+    Object.keys(frame).filter(key => !['offset','computedOffset','easing','composite'].includes(key))
+   )
+  ));
+  assert.deepEqual(properties, [['transform'], ['transform']], 'a new sample slides only the chart layer');
+  const motion = await layer.evaluate(el => {
+   const animation = el.getAnimations()[0];
+   const duration = animation.effect.getComputedTiming().duration;
+   const originalTime = animation.currentTime;
+   animation.pause();
+   const offsets = [0, duration / 2, duration].map(time => {
+    animation.currentTime = time;
+    return new DOMMatrix(getComputedStyle(el).transform).m41;
+   });
+   animation.currentTime = originalTime;
+   animation.play();
+   return {duration, offsets, width:el.clientWidth};
+  });
+  const [firstOffset, middleOffset, lastOffset] = motion.offsets;
+  assert.ok(motion.duration > 0 && motion.duration <= 4000 &&
+   firstOffset > middleOffset && middleOffset > 0 && Math.abs(lastOffset) < 0.1 &&
+   firstOffset <= motion.width * (4000 / 240000) + 0.1,
+  `the wave must settle within one sampling step: ${JSON.stringify(motion)}`);
+  if (process.env.MINTUNN_CHART_MEASURE) {
+   const cdp = await context.newCDPSession(page);
+   await cdp.send('Performance.enable');
+   const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(({name,value}) => [name,value]));
+   const before = await metrics();
+   const trace = await layer.evaluate(el => new Promise(resolve => {
+    const animation = el.getAnimations()[0], timestamps = [];
+    function frame(time) {
+     timestamps.push(time);
+     if (timestamps.length === 48) {
+      resolve({ elapsed: time - timestamps[0], frames: timestamps.length - 1, animation: animation.playState });
+     } else requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+   }));
+   const after = await metrics();
+   console.log(`Traffic layer: ${(trace.frames * 1000 / trace.elapsed).toFixed(1)} fps, ${after.LayoutCount - before.LayoutCount} layouts, ${trace.animation}`);
+  }
+  await page.getByRole('tab', {name: 'Tunnels', exact: true}).click();
+  assert.equal(await layer.evaluate(el => el.getAnimations().length), 0);
+  await page.getByRole('tab', {name: 'Overview', exact: true}).click();
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await pushSample();
+  assert.equal(await layer.evaluate(el => el.getAnimations().length), 0);
+
+  const phone = watchPage(await browser.newPage({
+   viewport: {width: 390, height: 844}, hasTouch: true, reducedMotion: 'reduce', locale: 'en-US'
+  }));
+  try {
+   await login(phone);
+   const frame = phone.locator('#traffic-frame');
+   await frame.scrollIntoViewIfNeeded();
+   const box = await frame.boundingBox();
+   await phone.touchscreen.tap(box.x + box.width * .96, box.y + box.height * .5);
+   assert.equal(await phone.locator('#traffic-time').getAttribute('datetime'),
+    new Date(state.trafficFixture.sample_times_ms.at(-1)).toISOString());
+  } finally { await phone.close(); }
+  await plot.focus();
+  await page.keyboard.press('End');
+  const selected = Date.parse(await page.locator('#traffic-time').getAttribute('datetime'));
+  await pushSample();
+  await page.keyboard.press('End');
+  assert.equal(Date.parse(await page.locator('#traffic-time').getAttribute('datetime')), selected + 4000);
+  await page.clock.setFixedTime(new Date(selected + 120000));
+  await page.evaluate(() => refresh({ force: true }));
+  assert.equal(await windowLabel.textContent(), 'Stale · 4m window');
+  await page.evaluate(() => {
+   Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+   document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.equal(await windowLabel.textContent(), 'Paused · 4m window');
+  await page.evaluate(() => {
+   Object.defineProperty(document, 'hidden', { get: () => false });
+   document.dispatchEvent(new Event('visibilitychange'));
+  });
+  state.trafficFixture = { sample_times_ms: [], rx_history: [], tx_history: [] };
+  await page.evaluate(() => refresh({ force: true }));
+  assert.equal(await windowLabel.textContent(), 'Awaiting samples');
+  assert.equal(await plot.getAttribute('aria-disabled'), 'true');
+ } finally { await context.close(); }
+}
+
+async function exerciseLivePause() {
+ reset();
+ state.listener = true;
+ const page = watchPage(await browser.newPage({ locale: 'fa-IR' }));
+ const base = `http://panel.test:${port}${state.path}`;
+ const now = new Date('2026-01-01T00:00:00Z');
+ const overviewPath = '/api/overview';
+ const listenerPath = '/api/linktest/server';
+ let overviewReads = 0, listenerReads = 0;
+ let releaseOverview;
+ const status = page.locator('#sync-status');
+ const paused = 'به‌روزرسانی متوقف است';
+ const ready = () => status.filter({ hasText: /^به‌روزرسانی (?!متوقف)/ }).waitFor();
+ const setHidden = hidden => page.evaluate(value => window.setFixtureVisibility(value), hidden);
+ const expectRead = (path, action) => Promise.all([
+  page.waitForResponse(response => new URL(response.url()).pathname === state.path + path),
+  action()
+ ]);
+ try {
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(new Date(now.getTime() + 60000));
+  await page.addInitScript(() => {
+   let hidden = true;
+   Object.defineProperties(document, {
+    hidden: { get: () => hidden },
+    visibilityState: { get: () => hidden ? 'hidden' : 'visible' }
+   });
+   window.setFixtureVisibility = value => {
+    hidden = value;
+    document.dispatchEvent(new Event('visibilitychange'));
+   };
+  });
+  await page.context().addCookies([{
+   name: sessionName('panel.test:' + port), value: 'fixture', url: base + '/'
+  }]);
+  page.on('request', request => {
+   const path = new URL(request.url()).pathname;
+   if (path === state.path + overviewPath) overviewReads++;
+   if (path === state.path + listenerPath) listenerReads++;
+  });
+  await page.goto(base + '/#/test');
+  await page.locator('#app').waitFor();
+  assert.equal(await status.textContent(), paused);
+  assert.equal(overviewReads, 1, 'hidden startup may fetch the authenticated shell once');
+  assert.equal(listenerReads, 0, 'hidden startup should not start listener updates');
+  await page.clock.fastForward(80000);
+  assert.equal(overviewReads, 1, 'hidden panels should not poll');
+
+  await expectRead(listenerPath, () => setHidden(false));
+  await ready();
+  assert.equal(overviewReads, 2);
+  assert.equal(listenerReads, 1);
+  await page.mouse.move(210, 30);
+  await page.clock.fastForward(74000);
+  assert.equal(await page.locator('html').getAttribute('data-live-paused'), null);
+  await page.clock.fastForward(1000);
+  await status.filter({ hasText: paused + ' · بی‌کاری' }).waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-live-paused'), 'idle');
+  const beforeIdle = [overviewReads, listenerReads];
+  await page.clock.fastForward(16000);
+  assert.deepEqual([overviewReads, listenerReads], beforeIdle, 'idle panels should not poll');
+
+  await expectRead(listenerPath, () => page.keyboard.press('Shift'));
+  await ready();
+  assert.deepEqual([overviewReads, listenerReads], beforeIdle.map(count => count + 1));
+
+  const held = new Promise(resolve => { state.onOverviewHeld = resolve; });
+  state.holdOverview = true;
+  await page.clock.fastForward(4000);
+  await held;
+  releaseOverview = state.releaseOverview;
+  const beforeResume = overviewReads;
+  const cancelled = page.waitForEvent('requestfailed', request =>
+   new URL(request.url()).pathname === state.path + overviewPath && /aborted/i.test(request.failure()?.errorText || '')
+  );
+  await setHidden(true);
+  await status.filter({ hasText: paused }).waitFor();
+  await cancelled;
+  state.tunnels.push(makeTunnel({}));
+  await expectRead(overviewPath, async () => {
+   await setHidden(false);
+   await setHidden(false);
+  });
+  await ready();
+  assert.equal(overviewReads, beforeResume + 1, 'resume should read fresh data while the old response is still blocked');
+  await page.getByRole('tab', { name: 'Tunnels', exact: true }).click();
+  await page.locator('#tunnels article').filter({ hasText: 't1' }).waitFor();
+  releaseOverview();
+  releaseOverview = null;
+  await page.clock.fastForward(3900);
+  assert.equal(overviewReads, beforeResume + 1, 'resume should not leave duplicate timers');
+  await expectRead(overviewPath, () => page.clock.fastForward(100));
+  assert.equal(overviewReads, beforeResume + 2);
+ } finally {
+  if (releaseOverview) releaseOverview();
+  await page.close();
+ }
+}
+
+async function exercisePageScroll() {
+ reset();
+ for (let i = 0; i < 8; i++) state.tunnels.push(makeTunnel({}));
+ const failures = [];
+ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  const page = watchPage(await browser.newPage({ viewport }));
+  try {
+   await login(page);
+   await page.getByRole('tab', { name: 'Tunnels', exact: true }).click();
+   await page.locator('#tunnels article').first().waitFor();
+   await page.locator('#view-tunnels').evaluate(section =>
+    Promise.allSettled(section.getAnimations().map(animation => animation.finished)));
+   const positions = () => page.evaluate(() => {
+    const panelElements = {
+     header: 'header', sidebar: '.rail', navigation: 'nav[role="tablist"]',
+     status: '#sync-status', toolbar: '#t-toolbar'
+    };
+    return Object.fromEntries(Object.entries(panelElements).map(([name, selector]) =>
+     [name, document.querySelector(selector).getBoundingClientRect().bottom]));
+   });
+   await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+   const before = await positions();
+   const target = Math.ceil(Math.max(...Object.values(before))) + 24;
+   const distance = await page.evaluate(top => {
+    window.scrollTo({ top, behavior: 'instant' });
+    return scrollY;
+   }, target);
+   assert.equal(distance, target, 'The tunnel list should extend beyond the controls');
+   const after = await positions();
+   for (const [name, bottom] of Object.entries(after)) {
+    if (Math.abs(before[name] - distance - bottom) >= 1) {
+     failures.push(`${name} stayed in place at ${viewport.width}px (bottom after scroll: ${bottom}px)`);
+    }
+   }
+  } finally { await page.close(); }
+ }
+ assert.deepEqual(failures, [], 'Panel controls should scroll with the page');
+}
+
+try {
+ await exerciseTunnelTelemetry();
+ await exerciseRecordedTraffic();
+ await exerciseLoadingFeedback();
+ await exerciseOverviewTraffic();
+ await exerciseLivePause();
+ await exercisePageScroll();
+ reset();
+ const page = watchPage(await browser.newPage({ viewport: { width: 1440, height: 1000 } }));
+ // Reproduce the legacy Secure-cookie collision on a non-loopback hostname.
+ await page.context().addCookies([{ name: 'ct_session', value: 'old-secure-session', domain: 'panel.test', path: '/', secure: true, httpOnly: true, sameSite: 'Strict' }]);
+ state.legacyCookie = true;
+ await page.goto(`http://panel.test:${port}${state.path}/`);
+ assert.equal(await page.locator('#login-version').textContent(), 'v' + displayVersion);
+ assert.match(await page.locator('#login-connection').textContent(), /HTTP/i);
+ await page.getByLabel('Login code', { exact: true }).fill('incorrect-fixture-code');
+ let resumeLogin;
+ const heldLogin = new Promise(resolve => { resumeLogin = resolve; });
+ await page.route('**/api/login', async r => { await heldLogin; await r.continue(); }, { times: 1 });
+ await page.getByRole('button', { name: 'Log in', exact: true }).click();
+ const signingIn = page.getByRole('button', {name: 'Signing in…'});
+ assert.equal(await signingIn.isDisabled(), true);
+ resumeLogin();
+ await page.locator('#login-error').filter({hasText: 'Wrong login code'}).waitFor();
+ await page.getByLabel('Login code', { exact: true }).fill(fixtureCode);
+ await page.getByRole('button', { name: 'Log in', exact: true }).click();
+ await page.locator('#login-error').filter({ hasText: 'Session expired' }).waitFor({ state: 'visible' });
+ assert.equal(await page.getByRole('button', { name: 'New tunnel', exact: true }).isVisible(), false);
+ state.legacyCookie = false;
+ // Login must succeed with that cookie still present and a stale overview in flight.
+ await login(page, true);
+ await page.locator('#update-pill').waitFor({ state: 'visible' });
+ assert.ok((await page.locator('#update-pill').textContent()).includes(fixtureNextVersion));
+ await page.locator('#update-pill').click();
+ await page.locator('#dlg-update').waitFor({ state: 'visible' });
+ assert.equal(await page.locator('#u-current').textContent(), displayVersion);
+ assert.match(await page.locator('#u-command').inputValue(), /install\.sh/);
+ await page.locator('#dlg-update .dfoot [data-close]').click();
+ await page.waitForFunction(() => location.hash === '#/');
+ assert.ok((await page.locator('#master-rx-line').getAttribute('d'))?.length > 0);
+ await page.screenshot({ path: 'test-results/panel-overview.png', fullPage: true });
+ // Health check opens over Manage from its overview tile and returns there.
+ await page.getByRole('button', { name: /Health check/ }).first().click();
+ await page.locator('#dlg-health .hrow').nth(1).waitFor();
+ assert.match(await page.locator('#health-body').textContent(), /Live Log if it stops/);
+ assert.equal(await page.evaluate(() => location.hash), '#/health');
+ await page.keyboard.press('Escape');
+ await page.waitForFunction(() => location.hash === '#/');
+ await page.getByRole('tab', { name: 'Tunnels', exact: true }).click();
+ await page.getByRole('button', { name: 'New tunnel', exact: true }).click();
+ await page.locator('[data-tmode="0"]').click();
+ await page.getByLabel('Kharej server IP', { exact: true }).fill('203.0.113.8');
+ await page.locator('#dlg-new summary').click();
+ await page.getByLabel('MTU', { exact: true }).fill('1');
+ await page.locator('#create-form [type=submit]').click();
+ await page.locator('#create-error').waitFor({ state: 'visible' }); assert.equal(state.createCalls, 0);
+ const localAlternates = page.locator('#f-local-alts');
+ const remoteAlternates = page.locator('#f-remote-alts');
+ await localAlternates.fill('192.0.2.20, 192.0.2.21');
+ await remoteAlternates.fill('198.51.100.20  198.51.100.21');
+ await page.getByLabel('MTU', { exact: true }).fill('1400');
+ await page.locator('#create-form [type=submit]').click();
+ await page.locator('#dlg-link').waitFor({ state: 'visible' });
+ assert.equal(state.createCalls, 1); assert.equal(state.lastCreate.mtu, 1400); assert.equal(state.lastCreate.remote_ip, '203.0.113.8');
+ assert.deepEqual(state.lastCreate.local_alternates, ['192.0.2.20', '192.0.2.21']);
+ assert.deepEqual(state.lastCreate.remote_alternates, ['198.51.100.20', '198.51.100.21']);
+ await page.locator('#dlg-link .dfoot [data-close]').click();
+ await page.getByRole('button', { name: 'Edit', exact: true }).click();
+ await page.getByRole('dialog', { name: 'Edit t1', exact: true }).waitFor();
+ assert.equal(await page.evaluate(() => location.hash), '#/t/t1/edit');
+ assert.equal(await localAlternates.inputValue(), '192.0.2.20, 192.0.2.21');
+ assert.equal(await remoteAlternates.inputValue(), '198.51.100.20, 198.51.100.21');
+ const advanced = page.locator('#dlg-new details').filter({ has: localAlternates });
+ if (!(await advanced.evaluate(details => details.open))) await advanced.locator('summary').click();
+ await remoteAlternates.fill('198.51.100.22, 198.51.100.23');
+ await page.getByLabel('MTU', { exact: true }).fill('1300');
+ await page.locator('#create-form [type=submit]').click();
+ await page.locator('#dlg-link').waitFor({ state: 'visible' });
+ assert.equal(state.updateCalls, 1); assert.equal(state.lastUpdate.mtu, 1300);
+ assert.deepEqual(state.lastUpdate.local_alternates, ['192.0.2.20', '192.0.2.21']);
+ assert.deepEqual(state.lastUpdate.remote_alternates, ['198.51.100.22', '198.51.100.23']);
+ await page.locator('#dlg-link .dfoot [data-close]').click();
+ // Live log: routed per tunnel, lines coloured by level, filterable.
+ await page.getByRole('button', { name: 'Logs', exact: true }).click();
+ await page.locator('#log-list li.err').waitFor();
+ assert.equal(await page.evaluate(() => location.hash), '#/t/t1/logs');
+ await page.locator('#log-filter').fill('tunnel t1 up');
+ assert.equal(await page.locator('#log-list li').count(), 1);
+ await page.locator('#dlg-logs .dfoot [data-close]').click();
+ await page.waitForFunction(() => location.hash === '#/tunnels');
+ // Stop asks first, then the card shows Stopped and offers Start.
+ await page.getByRole('button', { name: 'Stop', exact: true }).click();
+ await page.locator('#c-ok').click();
+ await page.locator('#tunnels .tun .state').filter({ hasText: 'Stopped' }).waitFor();
+ assert.equal(state.stopCalls, 1);
+ await page.getByRole('button', { name: 'Start', exact: true }).click();
+ await page.locator('#tunnels .tun .state').filter({ hasText: 'Connected' }).waitFor();
+ assert.equal(state.startCalls, 1);
+ await page.locator('[data-filter="up"]').click();
+ assert.equal(await page.locator('#tunnels .tun').count(), 1);
+ await page.locator('[data-filter="down"]').click();
+ assert.equal(await page.locator('#tunnels .tun').count(), 0);
+ await page.locator('[data-filter="all"]').click();
+ await page.locator('#t-search').fill('t1');
+ assert.equal(await page.locator('#tunnels .tun').count(), 1);
+ await page.locator('#t-search').fill('no-such-tunnel');
+ assert.equal(await page.locator('#tunnels .tun').count(), 0);
+ await page.locator('#t-search').fill('');
+ await page.screenshot({ path: 'test-results/panel-desktop.png', fullPage: true });
+ await page.setViewportSize({ width: 375, height: 812 });
+ assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+ assert.equal(await page.locator('#tunnels .tun').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+ await page.getByRole('tab', { name: 'Connection test', exact: true }).click();
+ await page.getByRole('button', { name: 'Start listener', exact: true }).click();
+ await page.locator('#t-iran-link').waitFor({ state: 'visible' });
+ assert.match(await page.locator('#t-iran-link').inputValue(), /^mintunn-test:\/\//);
+ assert.equal(state.listener, true);
+ await page.getByRole('button', { name: 'Stop listener', exact: true }).click();
+ await page.locator('#t-iran-status').waitFor({ state: 'hidden' });
+ await page.getByRole('tab', { name: /Kharej/ }).click();
+ await page.locator('#t-link').fill('mintunn-test://fixture');
+ await page.getByRole('button', { name: 'Run connection test', exact: true }).click();
+ await page.getByRole('button', { name: /^Deploy Best Direct \(/ }).waitFor();
+ const partial = page.locator('#t-job-progress tbody tr').filter({ hasText: 'fixture-partial' });
+ assert.match(await partial.textContent(), /PARTIAL.*Failed.*80.0 M/);
+ const echo = page.locator('#t-job-progress tbody tr').filter({ hasText: 'fixture-echo' });
+ assert.match(await echo.textContent(), /ECHO ONLY.*Not measured.*Not measured/);
+ await page.locator('#t-secret').fill('fixture-secret');
+ await page.getByRole('button', { name: /^Deploy Best Direct \(/ }).click();
+ await page.locator('#dlg-link').waitFor({ state: 'visible' }); assert.equal(state.deployCalls, 1); assert.equal(state.jobStarted, true);
+ await page.locator('#dlg-link .dfoot [data-close]').click();
+ await page.screenshot({ path: 'test-results/panel-mobile.png', fullPage: true });
+ // Restore posts the parsed backup after a confirmation.
+ await page.getByRole('tab', { name: 'Manage', exact: true }).click();
+ const openProxy = page.getByRole('button', { name: 'Configure proxy', exact: true });
+ const proxyDialog = page.getByRole('dialog', { name: 'Built-in proxy', exact: true });
+ await openProxy.click();
+ await proxyDialog.waitFor();
+ const proxyScope = proxyDialog.getByLabel('Listen on', { exact: true });
+ const proxyPort = proxyDialog.getByLabel('Port', { exact: true });
+ const proxyPassword = proxyDialog.getByLabel('Password', { exact: true });
+ const saveProxy = proxyDialog.getByRole('button', { name: 'Save proxy' });
+ assert.equal(await proxyScope.inputValue(), 'loopback');
+ assert.match(await proxyScope.evaluate(e => document.getElementById(e.getAttribute('aria-describedby')).textContent), /TUN forwarding/);
+ await saveProxy.click();
+ assert.match(await proxyDialog.getByRole('alert').textContent(), /whole port number/);
+ assert.equal(await proxyPort.evaluate(e => e === document.activeElement), true);
+ assert.equal(state.proxySaves, undefined);
+ await proxyPort.fill('10800');
+ assert.match(await proxyDialog.locator('#px-hint').textContent(), /10800=10800.*same port at both ends/);
+ await proxyScope.selectOption('tunnel');
+ await proxyDialog.getByLabel('Username', { exact: true }).fill('example-proxy-user');
+ await proxyPassword.fill('fixture-proxy-password');
+ assert.equal(await proxyDialog.evaluate(e => e.scrollWidth <= e.clientWidth), true);
+ await saveProxy.click();
+ await proxyDialog.waitFor({ state: 'hidden' });
+ assert.equal(state.proxy.bind_scope, 'tunnel');
+ assert.equal(state.proxy.has_password, true);
+ assert.match(await page.locator('#px-summary').textContent(), /Loopback and tunnel IPs/);
+ await openProxy.click();
+ await proxyDialog.waitFor();
+ assert.equal(await proxyScope.inputValue(), 'tunnel');
+ assert.equal(await proxyPassword.inputValue(), '');
+ await proxyDialog.getByLabel('Proxy', { exact: true }).selectOption('0');
+ assert.equal(await proxyScope.isDisabled(), true);
+ await saveProxy.click();
+ await proxyDialog.waitFor({ state: 'hidden' });
+ assert.equal(state.proxy.enabled, false);
+ assert.match(await page.locator('#btn-backup').getAttribute('href'), /\/api\/backup$/);
+ await page.locator('#restore-file').setInputFiles({ name: 'b.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ format: 'mintunn-backup/1', tunnels: [{ name: 'r1', role: 'iran', method: 'gre', remote_ip: '203.0.113.9' }] })) });
+ await page.locator('#c-ok').click();
+ await page.locator('#toast').filter({ hasText: '1 created' }).waitFor();
+ assert.equal(state.restoreCalls, 1); assert.equal(state.lastRestore.tunnels[0].name, 'r1');
+ await page.setViewportSize({ width: 1280, height: 900 });
+ await page.getByRole('button', { name: 'Open settings', exact: true }).click();
+ await page.locator('#dlg-settings').screenshot({ path: 'test-results/panel-settings.png' });
+ const basePath = page.getByLabel('Base path', { exact: true });
+ await basePath.fill('/invalid!path');
+ assert.equal(await basePath.evaluate(input => input.validity.patternMismatch), true);
+ await basePath.fill('/panel-changed');
+ assert.equal(await basePath.evaluate(input => input.checkValidity()), true);
+ // Resume polling after the fixture changes the base path, before it replies.
+ state.afterSettingsMove = () => page.evaluate(async () => {
+  document.dispatchEvent(new Event('visibilitychange'));
+  await refresh({force:true});
+ });
+ await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+ await page.waitForURL(`http://panel.test:${port}/panel-changed/`);
+ assert.equal(state.path, '/panel-changed');
+ await page.close();
+ reset(); state.failStart = true;
+ const retryPage = watchPage(await browser.newPage()); await login(retryPage);
+ await retryPage.getByRole('tab', { name: 'Tunnels', exact: true }).click();
+ await retryPage.getByRole('button', { name: 'New tunnel', exact: true }).click();
+ await retryPage.getByLabel('Kharej server IP', { exact: true }).fill('203.0.113.8');
+ await retryPage.locator('#create-form [type=submit]').click();
+ await retryPage.getByRole('button', { name: 'Retry start', exact: true }).waitFor();
+ await retryPage.getByRole('button', { name: 'Retry start', exact: true }).click();
+ await retryPage.locator('#dlg-link').waitFor({ state: 'visible' });
+ assert.equal(state.createCalls, 1); assert.equal(state.restartCalls, 1);
+ await retryPage.close();
+ reset(); state.awaitPeer = true;
+ const streamPage = watchPage(await browser.newPage({ viewport: { width: 360, height: 812 } }));
+ await login(streamPage);
+ await streamPage.getByRole('tab', { name: 'Tunnels', exact: true }).click();
+ await streamPage.getByRole('button', { name: 'New tunnel', exact: true }).click();
+ await streamPage.locator('#dlg-new').waitFor({ state: 'visible' });
+ const streamTLS = streamPage.getByLabel('Stream encryption', { exact: true });
+ const realClientIP = streamPage.getByLabel('Send Real Client IP', { exact: true });
+ assert.equal(await realClientIP.isVisible(), false);
+ const streamEdge = streamPage.getByLabel('WSS reverse proxy (optional)', { exact: true });
+ const streamPadding = streamPage.getByLabel('Encrypted padding (0–256 bytes)', { exact: true });
+ const streamJitter = streamPage.getByLabel('Optional handshake jitter (0–25 ms)', { exact: true });
+ assert.equal(await streamTLS.isVisible(), true); // Reverse GRE uses a TCP carrier.
+ assert.equal(await streamTLS.isChecked(), false);
+ await streamPage.locator('[data-tmode="0"]').click();
+ assert.equal(await streamTLS.isVisible(), false); // Direct GRE with AUTO is raw.
+ await streamPage.locator('[data-prof="turbo"]').click();
+ assert.equal(await streamTLS.isVisible(), true);
+ await streamPage.locator('.proto-card').filter({ has: streamPage.locator('code', { hasText: /^direct\+wss$/ }) }).click();
+ assert.equal(await realClientIP.isChecked(), false);
+ await realClientIP.check();
+ await streamTLS.focus();
+ await streamPage.keyboard.press('Space');
+ assert.equal(await streamTLS.isChecked(), true);
+ assert.match(await streamPage.locator('#stream-help').textContent(), /authenticated encryption after the HTTP Upgrade/);
+ await streamEdge.fill('edge.example.com:443');
+ await streamPadding.fill('256');
+ await streamJitter.fill('25');
+ assert.match(await streamJitter.getAttribute('aria-describedby'), /stream-cost/);
+ assert.match(await streamPage.locator('#stream-cost').textContent(), /loopback benchmark.*18–21 ms/);
+ assert.equal(await streamPage.locator('#dlg-new').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+ await streamPage.getByLabel('Kharej server IP', { exact: true }).fill('203.0.113.8');
+ await streamPage.locator('#create-form [type=submit]').click();
+ await streamPage.getByRole('heading', { name: 'Waiting for listener setup link' }).waitFor();
+ assert.match(await streamPage.locator('#d-link-help').textContent(), /back here to verify its fingerprint/);
+ assert.match(await streamPage.locator('#toast').textContent(), /Tunnel saved. Waiting/);
+ assert.equal(state.lastCreate.stream_tls, true);
+ assert.equal(state.lastCreate.send_real_client_ip, true);
+ assert.equal(state.lastCreate.stream_edge, 'edge.example.com:443');
+ assert.equal(state.lastCreate.stream_padding, 256);
+ assert.equal(state.lastCreate.stream_jitter_ms, 25);
+ assert.equal(Object.hasOwn(state.lastCreate, 'stream_pin'), false);
+ await streamPage.locator('#dlg-link .dfoot [data-close]').click();
+ await streamPage.locator('#tunnels .tun .state').filter({ hasText: 'Waiting for listener link' }).waitFor();
+ assert.equal(await streamPage.getByRole('button', { name: 'Restart', exact: true }).isVisible(), false);
+ assert.equal(await streamPage.locator('#tunnels .tun').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+ await streamPage.getByRole('button', { name: 'Add from link', exact: true }).click();
+ await streamPage.getByLabel('Setup link', { exact: true }).fill('mintunn://listener-return');
+ await streamPage.locator('#import-form [type=submit]').click();
+ await streamPage.getByRole('heading', { name: 'Setup link for t1' }).waitFor();
+ await streamPage.locator('#dlg-link .dfoot [data-close]').click();
+ await streamPage.locator('#tunnels .tun .state').filter({ hasText: 'Connected' }).waitFor();
+ await streamPage.getByRole('button', { name: 'Edit', exact: true }).click();
+ await streamPage.locator('#dlg-new').waitFor({ state: 'visible' });
+ assert.equal(await streamTLS.isChecked(), true);
+ assert.equal(await streamEdge.inputValue(), 'edge.example.com:443');
+ await streamPage.locator('.proto-card').filter({ has: streamPage.locator('code', { hasText: /^direct\+tcp$/ }) }).click();
+ assert.equal(await streamEdge.isVisible(), false);
+ const chunkVariation = streamPage.getByLabel('Early TCP chunk variation (0–256)', { exact: true });
+ assert.equal(await chunkVariation.inputValue(), '256');
+ assert.match(await streamPage.locator('#stream-help').textContent(), /TLS 1\.3 and can split early writes into bounded chunks/);
+ await streamPage.locator('#create-form [type=submit]').click();
+ await streamPage.getByRole('heading', { name: 'Setup link for t1' }).waitFor();
+ assert.equal(state.lastUpdate.stream_tls, true);
+ assert.equal(Object.hasOwn(state.lastUpdate, 'stream_edge'), false);
+ assert.equal(Object.hasOwn(state.lastUpdate, 'stream_pin'), false);
+ await streamPage.locator('#dlg-link .dfoot [data-close]').click();
+ await streamPage.getByRole('button', { name: 'Edit', exact: true }).click();
+ await streamPage.getByRole('dialog', { name: 'Edit t1', exact: true }).waitFor();
+ assert.equal(await realClientIP.isChecked(), true);
+ await realClientIP.uncheck();
+ await streamTLS.uncheck();
+ assert.equal(await chunkVariation.isVisible(), false);
+ await streamPage.locator('#create-form [type=submit]').click();
+ await streamPage.getByRole('heading', { name: 'Setup link for t1' }).waitFor();
+ assert.equal(state.lastUpdate.send_real_client_ip, false);
+ assert.equal(state.lastUpdate.stream_tls, false);
+ assert.equal(Object.hasOwn(state.lastUpdate, 'stream_padding'), false);
+ assert.equal(Object.hasOwn(state.lastUpdate, 'stream_jitter_ms'), false);
+ await streamPage.locator('#dlg-link .dfoot [data-close]').click();
+ await streamPage.getByRole('button', { name: 'New tunnel', exact: true }).click();
+ await streamPage.locator('[data-tmode="0"]').click();
+ await streamPage.locator('.proto-card').filter({ has: streamPage.locator('code', { hasText: /^direct\+quic-datagram$/ }) }).click();
+ const quicCongestion = streamPage.getByLabel('QUIC congestion control', { exact: true });
+ const quicObfuscation = streamPage.getByLabel('QUIC packet obfuscation', { exact: true });
+ assert.equal(await streamTLS.isVisible(), false);
+ assert.equal(await streamPage.getByLabel('Tunnel port (UDP)', { exact: true }).isVisible(), true);
+ assert.equal(await quicCongestion.inputValue(), 'reno');
+ await quicCongestion.selectOption('bbr');
+ const fecMode = streamPage.getByLabel('Forward error correction', { exact: true });
+ assert.equal(await fecMode.locator('option:checked').textContent(), 'Off');
+ await fecMode.selectOption('adaptive');
+ await quicObfuscation.focus();
+ await streamPage.keyboard.press('Space');
+ assert.equal(await quicObfuscation.isChecked(), true);
+ assert.equal(await streamPage.locator('#dlg-new').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+ await streamPage.getByLabel('Kharej server IP', { exact: true }).fill('203.0.113.9');
+ await streamPage.locator('#create-form [type=submit]').click();
+ await streamPage.locator('#dlg-link').waitFor({ state: 'visible' });
+ assert.equal(state.lastCreate.method, 'quic-datagram');
+ assert.equal(state.lastCreate.stream_tls, true);
+ assert.equal(state.lastCreate.quic_congestion, 'bbr');
+ assert.equal(state.lastCreate.quic_obfuscate, true);
+ assert.equal(state.lastCreate.fec_mode, 'adaptive');
+ assert.equal(Object.hasOwn(state.lastCreate, 'stream_padding'), false);
+ await streamPage.locator('#dlg-link .dfoot [data-close]').click();
+ await streamPage.getByRole('button', { name: 'New tunnel', exact: true }).click();
+ await streamPage.locator('[data-tmode="0"]').click();
+ await streamPage.locator('.proto-card').filter({ has: streamPage.locator('code', { hasText: /^game-fec$/ }) }).click();
+ assert.equal(await fecMode.isVisible(), false);
+ await streamPage.locator('#dlg-new summary').click();
+ assert.equal(await realClientIP.isVisible(), true);
+ await streamPage.locator('#f-noiface').uncheck();
+ assert.equal(await realClientIP.isVisible(), false);
+ assert.equal(await fecMode.locator('option:checked').textContent(), 'Fixed (2+1)');
+ await fecMode.selectOption('adaptive');
+ assert.equal(await streamPage.getByLabel('MTU', { exact: true }).getAttribute('placeholder'), 'Auto (1411)');
+ await streamPage.locator('.proto-card').filter({ has: streamPage.locator('code', { hasText: /^faketcp$/ }) }).click();
+ assert.equal(await fecMode.isVisible(), false);
+ const fakeHandshake = streamPage.getByLabel('FakeTCP handshake', { exact: true });
+ const rstGuard = streamPage.getByLabel('FakeTCP RST guard', { exact: true });
+ assert.equal(await fakeHandshake.isChecked(), false);
+ assert.equal(await rstGuard.isChecked(), true);
+ await fakeHandshake.check();
+ await rstGuard.uncheck();
+ await streamPage.getByLabel('Kharej server IP', { exact: true }).fill('203.0.113.9');
+ await streamPage.locator('#create-form [type=submit]').click();
+ await streamPage.locator('#dlg-link').waitFor({ state: 'visible' });
+ assert.equal(state.lastCreate.faketcp_handshake, true);
+ assert.equal(state.lastCreate.faketcp_rst_guard, false);
+ assert.equal(Object.hasOwn(state.lastCreate, 'fec_mode'), false);
+ await streamPage.close();
+ reset();
+ const ui = watchPage(await browser.newPage({ viewport: { width: 1440, height: 900 } }));
+ state.tunnels.push({ ...makeTunnel({ ports: ['80', '443', '8080', '9090=81'] }), state: 'awaiting peer', quota_gb: 25, quota: { active: true, quota_gb: 25 } });
+ await login(ui);
+ await ui.setViewportSize({ width: 360, height: 800 });
+ assert.equal(await ui.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+ await ui.setViewportSize({ width: 1440, height: 900 });
+ assert.equal(await ui.locator('#overview-kpis').count(), 0);
+ assert.doesNotMatch(await ui.locator('#view-overview').innerText(), /awaiting peer/i);
+ assert.equal(await ui.locator('#tunnels article.tun').count(), 0, 'first login should leave hidden tunnel cards unmounted');
+ const hiddenChanges = await ui.evaluateHandle(() => {
+  let count = 0;
+  const observer = new MutationObserver(records => { count += records.length; });
+  for (const view of document.querySelectorAll('.view[hidden]')) {
+   observer.observe(view, {attributes:true, childList:true, characterData:true, subtree:true});
+  }
+  return () => { observer.disconnect(); return count; };
+ });
+ const previousCurve = await ui.locator('#master-rx-line').getAttribute('d');
+ state.tunnels[0].status.rx_bytes = 2 * 1024 * 1024;
+ state.trafficFixture = { rx_history: series(10, 0).rx_history };
+ await ui.waitForFunction(previous => document.getElementById('master-rx-line').getAttribute('d') !== previous, previousCurve, {timeout:12000});
+ assert.equal(await hiddenChanges.evaluate(stop => stop()), 0, 'routine overview poll changed a hidden view');
+ await hiddenChanges.dispose();
+ await ui.locator('#nav-overview').focus();
+ await ui.keyboard.press('ArrowRight');
+ await ui.locator('#view-test').waitFor();
+ await ui.keyboard.press('ArrowRight');
+ await ui.locator('#tunnels .state').filter({ hasText: 'Awaiting peer' }).waitFor();
+ assert.equal(await ui.locator('#tunnels .traffic-totals bdi').first().textContent(), '2.0 MiB', 'opening Tunnels must use the latest poll');
+ await ui.keyboard.press('Home');
+ await ui.locator('#view-overview').waitFor();
+ await ui.locator('#theme-btn').click();
+ for (const mode of ['dark', 'light', 'auto']) {
+  await ui.locator('[data-mode="' + mode + '"]').click();
+  assert.equal(await ui.locator('html').getAttribute('data-theme'), mode);
+ }
+ for (const swatch of await ui.locator('#th-swatches button').all()) {
+  await swatch.click();
+  assert.equal(await swatch.getAttribute('aria-pressed'), 'true');
+ }
+ await ui.locator('#th-swatches [data-accent="mono"]').click();
+ await ui.locator('[data-mode="dark"]').click();
+ await ui.keyboard.press('Escape');
+ await ui.locator('#dlg-theme').waitFor({ state: 'hidden' });
+ assert.equal(await ui.locator('#theme-btn').evaluate(el => el === document.activeElement), true);
+ await ui.screenshot({ path: 'test-results/overview-dark.png', fullPage: true });
+ await ui.reload();
+ await ui.locator('#nav-overview').waitFor();
+ assert.equal(await ui.locator('html').getAttribute('data-theme'), 'dark');
+ await ui.emulateMedia({ reducedMotion: 'reduce' });
+ for (const width of [320, 360, 390, 560, 720, 768, 850, 960, 1024, 1280, 1440]) {
+  await ui.setViewportSize({ width, height: 900 });
+  for (const view of ['overview', 'test', 'tunnels', 'manage']) {
+   await ui.locator('#nav-' + view).click();
+   await ui.locator('#view-' + view).waitFor();
+   assert.equal(await ui.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, view + ' overflows ' + width);
+  }
+ }
+ await ui.locator('#theme-btn').click();
+ await ui.locator('[data-mode="light"]').click();
+ await ui.keyboard.press('Escape');
+ await ui.locator('#nav-overview').click();
+ await ui.locator('#view-overview').waitFor();
+ await ui.screenshot({ path: 'test-results/overview-light.png', fullPage: true });
+ await ui.locator('#update-pill').click();
+ await ui.locator('#u-run').click();
+ await ui.locator('#c-ok').click();
+ await ui.locator('#u-state').filter({ hasText: 'Version on disk: ' + fixtureNextVersion }).filter({ hasText: 'Failed service: fixture.service' }).waitFor();
+ assert.equal(await ui.locator('#u-run').isEnabled(), true);
+ await ui.keyboard.press('Escape');
+ await ui.locator('#nav-manage').click();
+ await ui.locator('[data-go="#/proxy"]').click();
+ await ui.locator('#px-port').fill('10800');
+ await ui.route('**/api/proxy', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Fixture service unavailable' }) }));
+ await ui.locator('#proxy-form [type=submit]').click();
+ await ui.locator('#proxy-error').filter({ hasText: 'Fixture service unavailable' }).waitFor();
+ assert.equal(await ui.locator('#proxy-form [type=submit]').isEnabled(), true);
+ await ui.unroute('**/api/proxy');
+ await ui.keyboard.press('Escape');
+ await ui.locator('#btn-manage-peer').click();
+ await ui.locator('#peer-remote').fill('203.0.113.12');
+ await ui.locator('#peer-form [type=submit]').click();
+ await ui.locator('#dlg-peer').waitFor({ state: 'hidden' });
+ assert.equal(state.tunnels[0].remote_ip, '203.0.113.12');
+ await ui.locator('#btn-restart-all-2').click();
+ await ui.locator('#c-ok').click();
+ await ui.locator('#toast').filter({ hasText: 'All tunnels restarted' }).waitFor();
+ const interval = ui.locator('[data-ar]').nth(1);
+ await interval.click();
+ await ui.waitForFunction(() => document.querySelectorAll('[data-ar]')[1].getAttribute('aria-pressed') === 'true');
+ assert.equal(state.restartHours, Number(await interval.getAttribute('data-ar')));
+ const downloaded = ui.waitForEvent('download');
+ await ui.locator('#btn-backup').click();
+ assert.equal(await (await downloaded).failure(), null);
+ await ui.locator('#btn-bench').click();
+ await ui.locator('#bench-status').filter({ hasText: 'No running tunnel to measure' }).waitFor();
+ await ui.locator('#btn-optimize').click();
+ await ui.locator('#toast').filter({ hasText: 'Kernel tuning applied' }).waitFor();
+ await ui.locator('[data-go="#/telegram"]').click();
+ await ui.locator('#tg-lang').selectOption('en');
+ await ui.locator('#tg-token').fill('fixture-only-token');
+ await ui.locator('#tg-chat').fill('1234');
+ await ui.locator('#tg-form [type=submit]').click();
+ await ui.locator('#toast').filter({ hasText: 'Telegram alerts saved' }).waitFor();
+ await ui.locator('#tg-test').click();
+ await ui.locator('#toast').filter({ hasText: 'Test message sent' }).waitFor();
+ await ui.locator('#tg-remove').click();
+ await ui.locator('#c-ok').click();
+ await ui.locator('#toast').filter({ hasText: 'Telegram alerts removed' }).waitFor();
+ assert.deepEqual(state.telegram, {});
+ await ui.keyboard.press('Escape');
+ await ui.locator('#nav-tunnels').click();
+ const card = ui.locator('#tunnels .tun').first();
+ assert.equal(await card.locator('.fwd-pills button.port-pill:not(.port-more)').count(), 3);
+ const more = card.getByRole('button', {name:'Show 1 more forwarded port', exact:true});
+ assert.equal(await more.textContent(), '+1');
+ assert.equal(await more.getAttribute('aria-controls'), 'dlg-ports');
+ assert.match(await card.locator('.rates [data-traffic="download"]').textContent(), /↓ Download/);
+ assert.match(await card.locator('.traffic-totals [data-traffic="upload"]').textContent(), /↑ Upload/);
+ await more.focus();
+ await ui.keyboard.press('Enter');
+ await ui.locator('#dlg-ports').waitFor();
+ assert.equal(await ui.locator('#ports-list button').count(), 4);
+ await ui.locator('#ports-search').fill('9090');
+ assert.equal(await ui.locator('#ports-list button').count(), 1);
+ await ui.locator('#ports-list button').click();
+ await ui.locator('#ports-copy-all').click();
+ await ui.keyboard.press('Escape');
+ await card.locator('.port-more:focus').waitFor();
+ await ui.getByRole('button', { name: '+ Add Quota' }).click();
+ await ui.locator('#qa-gb').fill('0');
+ await ui.locator('#qa-form [type=submit]').click();
+ await ui.locator('#qa-error').waitFor();
+ await ui.locator('[data-qadd="10"]').click();
+ await ui.locator('#qa-form [type=submit]').click();
+ await ui.locator('#dlg-quota-add').waitFor({ state: 'hidden' });
+ assert.equal(state.tunnels[0].quota_gb, 35);
+ await ui.getByRole('button', { name: 'Reset Usage' }).click();
+ await ui.locator('#c-ok').click();
+ await ui.locator('#toast').filter({ hasText: 'Reset usage' }).waitFor();
+ await ui.getByRole('button', { name: 'Delete t1', exact: true }).click();
+ await ui.keyboard.press('Escape');
+ assert.equal(state.tunnels.length, 1);
+ await ui.getByRole('button', { name: 'Delete t1', exact: true }).click();
+ await ui.locator('#c-ok').click();
+ await ui.locator('#tunnels .tun').waitFor({ state: 'hidden' });
+ assert.equal(state.tunnels.length, 0);
+ await ui.locator('#btn-logout').click();
+ await ui.getByRole('button', {name:'Log in', exact:true}).waitFor();
+ await ui.close();
+ for (const locale of ['en-US', 'fa-IR']) {
+  for (const viewport of [{width:1440,height:900}, {width:390,height:844}]) {
+   await exerciseTunnelControls(locale, viewport);
+  }
+ }
+ assert.deepEqual(errors, []);
+ assert.deepEqual(consoleErrors, []);
+ console.log('Expected fixture HTTP responses:', [...expectedHTTP].map(([response, count]) => `${response} (${count})`).join(', '));
+ console.log('PASS: English and Persian desktop/mobile command palette, keyboard shortcuts, bilingual search, focus, theme toggling, filter and search combinations, combined traffic curves and missing samples, system clipboard for single and grouped port rules, IP and setup links');
+ console.log('PASS: keyboard section navigation, waiting-peer state, 3 themes, 7 accents, persisted appearance, modal focus return, update restart failure, proxy HTTP failure, management controls and 4 sections at 11 widths (320–1440), no unexpected console or page errors');
+ console.log('PASS: legacy Secure cookie recovery, login/overview race, update dialog, telemetry chart, health check, validation, Create, Edit, live log, stop/start, filters, failed-start retry, Iran listener, Kharej live job, direct deployment, restore, settings, hash routing, desktop/mobile overflow, built-in proxy scope and credentials, protected-stream options, listener return link, QUIC settings, adaptive FEC, FakeTCP settings');
+} finally { await browser.close({ reason: 'Panel browser suite cleanup' }); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }

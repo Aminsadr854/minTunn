@@ -1,0 +1,33 @@
+//go:build unix
+
+package tunnel
+
+import (
+	"os"
+	"syscall"
+)
+
+// LockDir holds the per-tunnel lock files shared with mintunn-kernel.
+var LockDir = "/run"
+
+// lockTunnel takes /run/mintunn-<name>.lock, the lock mintunn-kernel holds
+// while it brings the tunnel up or down.
+func lockTunnel(name string) (func(), error) {
+	return lockFile(LockDir + "/mintunn-" + name + ".lock")
+}
+
+func lockFile(path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	// Never wait behind an up/down in progress: the caller retries later.
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if err == syscall.EWOULDBLOCK {
+			return nil, errBusy
+		}
+		return nil, err
+	}
+	return func() { _ = f.Close() }, nil
+}
